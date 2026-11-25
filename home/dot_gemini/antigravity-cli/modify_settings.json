@@ -1,0 +1,33 @@
+{{- /* chezmoi:modify-template */ -}}
+{{- $data := dict -}}
+{{- if trim .chezmoi.stdin -}}
+{{-   $data = fromJson .chezmoi.stdin -}}
+{{- end -}}
+
+{{- $_ := set $data "allowNonWorkspaceAccess" true -}}
+{{- $_ := set $data "model" "Gemini 4 Neon (Medium)" -}}
+{{- $_ := set $data "agentMode" "auto" -}}
+
+{{- $perms := dict -}}
+{{- if hasKey $data "permissions" -}}
+{{-   $perms = index $data "permissions" -}}
+{{- end -}}
+{{- $allow := list -}}
+{{- if hasKey $perms "allow" -}}
+{{-   $allow = index $perms "allow" -}}
+{{- end -}}
+{{- if not (has "mcp(*)" $allow) -}}
+{{-   $allow = append $allow "mcp(*)" -}}
+{{- end -}}
+{{- $_ := set $perms "allow" $allow -}}
+{{- $_ := set $data "permissions" $perms -}}
+
+{{- $statusLine := dict
+  "type" "command"
+  "command" (printf "node %s" (joinPath .chezmoi.homeDir ".gemini" "antigravity-cli" "statusline.mjs"))
+  "padding" 0
+  "stack_with_default" false
+-}}
+{{- $_ := set $data "statusLine" $statusLine -}}
+
+{{- $data | toPrettyJson -}}

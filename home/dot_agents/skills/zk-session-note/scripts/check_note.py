@@ -54,7 +54,10 @@ def main() -> int:
         errors.append(f"file not found: {path}")
         return report(errors, warnings, args.json)
 
-    text = path.read_text(encoding="utf-8", errors="replace")
+    raw = path.read_bytes()
+    if b"\r" in raw:
+        errors.append("file contains CR/CRLF line endings (use LF)")
+    text = raw.decode("utf-8", errors="replace").replace("\r\n", "\n").replace("\r", "\n")
     rel = path.relative_to(root).as_posix() if path.is_relative_to(root) else str(path)
 
     # 1. Location and filename.

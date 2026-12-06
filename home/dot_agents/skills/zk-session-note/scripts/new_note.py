@@ -65,6 +65,7 @@ def main() -> int:
             raise SystemExit(f"error: body file not found: {body_path}")
         body = body_path.read_text(encoding="utf-8")
 
+    body = body.replace("\r\n", "\n").replace("\r", "\n")
     body = body.lstrip("\n").rstrip() + "\n"
     if not body.strip():
         raise SystemExit("error: body is empty")
@@ -129,7 +130,7 @@ def main() -> int:
         return 0
 
     try:
-        with path.open("x", encoding="utf-8") as handle:
+        with path.open("x", encoding="utf-8", newline="\n") as handle:
             handle.write(content)
     except FileExistsError:
         raise SystemExit(f"error: file already exists: {path}")

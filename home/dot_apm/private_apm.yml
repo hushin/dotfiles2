@@ -70,6 +70,7 @@ dependencies:
     - cursor/plugins/pstack/skills/typescript-best-practices
     - cursor/plugins/pstack/skills/unslop
     - cursor/plugins/pstack/skills/why
+    - janestreet/agent_skills/socratic-tutor
   mcp: []
 includes: auto
 scripts: {}

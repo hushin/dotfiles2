@@ -19,6 +19,17 @@ my-setup.ps1
 
 `install-0-all`
 
+### Wi-Fi 安定化設定（MediaTek MT7925 / TP-Link Wi-Fi 7 PCIe 向け）
+
+切断および S3 スリープ復帰後のオフライン対策として、Wi-Fi アダプター詳細設定（省電力・802.11be・ローミング・WOWLAN 5 項目）と PCIe ASPM（AC 電源）をまとめて調整します（管理者権限へ自動昇格）。
+
+```powershell
+my-setup.ps1 setup-wifi-stability
+
+# 現在値だけ確認（管理者権限不要）
+~\bin-win\setup-scripts\setup-wifi-stability.ps1 -ShowCurrent
+```
+
 ### プロジェクトバックアップ (restic)
 
 `setup-project-backup` は restic のパスワードを 1Password から取得します。バックアップ実行時は DPAPI で暗号化したキャッシュを使うため、1Password の認証ダイアログは表示されません。

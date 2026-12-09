@@ -32,3 +32,8 @@ if ! git help -a | grep -qw "wt"; then
     echo "install git-wt"
     go install github.com/k1LoW/git-wt@latest
 fi
+
+if ! has "rsrc" && has "uv"; then
+    echo "install research-sources (rsrc)"
+    uv tool install research-sources
+fi

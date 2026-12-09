@@ -81,3 +81,28 @@ OAuth 認証と秘密情報のみ手動（ツール本体とスキル `gws-*` �
 
 - PowerShell から `--params` に JSON を渡すときは内側の `"` を `\"` でエスケープする
 - `gws auth status` で `The OAuth client was deleted.` が出たら `client_secret.json` を差し替えて再ログインする
+
+## research-sources (rsrc)
+
+ツール本体（`uv tool install research-sources`）、依存ツール（`mise` 経由の `deno` / `yt-dlp`）、スキル（`apm` 経由の `research-sources`）は chezmoi で管理している。
+HN / App Store / LinkedIn / YouTube / X 単体取得（FxTwitter） / Reddit アーカイブ（Arctic Shift）は認証不要で利用できる。
+
+ログインセッションが必要な機能（X 検索・Reddit 検索/ライブスレッド・TikTok 等）を使う場合のみ手動設定する。
+
+### X 検索（任意）
+
+- Cookie ペアを使う場合（権限 600 必須）:
+  ```sh
+  mkdir -p ~/.config/rsrc
+  install -m 600 /dev/null ~/.config/rsrc/x.env
+  # エディタで AUTH_TOKEN=... と CT0=... を記入
+  ```
+- Chrome プロファイルを使う場合（実験的）: `rsrc x connect`
+- Ego Lite を使う場合: `rsrc x search --backend x-browser ...`
+
+### アップデート / 動作確認
+
+```sh
+uv tool upgrade research-sources
+rsrc check
+```

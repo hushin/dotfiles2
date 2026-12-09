@@ -15,3 +15,9 @@ if (-not (Get-Command gws -ErrorAction SilentlyContinue) -and (Get-Command npm -
     Write-Host "Installing @googleworkspace/cli (gws)..." -ForegroundColor Yellow
     npm install -g --allow-scripts=@googleworkspace/cli @googleworkspace/cli
 }
+
+# research-sources (rsrc)
+if (-not (Get-Command rsrc -ErrorAction SilentlyContinue) -and (Get-Command uv -ErrorAction SilentlyContinue)) {
+    Write-Host "Installing research-sources (rsrc)..." -ForegroundColor Yellow
+    uv tool install research-sources
+}

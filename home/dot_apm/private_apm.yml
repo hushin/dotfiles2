@@ -71,6 +71,7 @@ dependencies:
     - cursor/plugins/pstack/skills/unslop
     - cursor/plugins/pstack/skills/why
     - janestreet/agent_skills/socratic-tutor
+    - SamuelZ12/research-sources/skills/research-sources
   mcp: []
 includes: auto
 scripts: {}

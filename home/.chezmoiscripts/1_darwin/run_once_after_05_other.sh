@@ -37,3 +37,9 @@ if ! has "rsrc" && has "uv"; then
     echo "install research-sources (rsrc)"
     uv tool install research-sources
 fi
+
+if ! has "gemini-api"; then
+    echo "install gemini-api"
+    mkdir -p "$HOME/.local/bin"
+    curl -fsSL https://raw.githubusercontent.com/google-gemini/gemini-api-cli/main/scripts/install.sh | GEMINI_INSTALL_DIR="$HOME/.local/bin" bash
+fi

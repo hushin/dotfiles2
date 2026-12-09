@@ -106,3 +106,35 @@ HN / App Store / LinkedIn / YouTube / X 単体取得（FxTwitter） / Reddit ア
 uv tool upgrade research-sources
 rsrc check
 ```
+
+## Gemini API CLI (gemini-api)
+
+ツール本体（公式インストーラ）とスキル（`apm` 経由の `gemini-api-cli`）は chezmoi で管理している。API キーの設定のみ手動で行う。
+
+### API キー設定
+
+[Google AI Studio](https://aistudio.google.com/api-keys) で API キーを取得し、ログインまたは環境変数で設定する（優先順位: `--api-key` > `GEMINI_API_KEY` > OS キーチェーン > `~/.config/gemini-api/config.yaml`）。
+
+```sh
+# 対話的に設定（macOS Keychain / Windows Credential Manager / Linux Secret Service に保存。キーチェーン未構成の WSL 等では ~/.config/gemini-api/config.yaml へフォールバック）
+gemini-api auth login
+
+# キーを直接指定して保存（ヘッドレス Linux / WSL でキーチェーンを使わない場合は --no-keyring を付与）
+gemini-api auth login --api-key "<YOUR_API_KEY>"
+```
+
+環境変数 `GEMINI_API_KEY` が設定されている場合は保存済み認証情報より優先される。
+
+### アップデート / 動作確認
+
+```sh
+# macOS / Linux
+curl -fsSL https://raw.githubusercontent.com/google-gemini/gemini-api-cli/main/scripts/install.sh | GEMINI_INSTALL_DIR="$HOME/.local/bin" bash
+
+# Windows (PowerShell)
+irm https://raw.githubusercontent.com/google-gemini/gemini-api-cli/main/scripts/install.ps1 | iex
+
+# 動作確認
+gemini-api --version
+gemini-api whoami
+```

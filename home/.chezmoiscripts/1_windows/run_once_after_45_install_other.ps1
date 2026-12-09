@@ -21,3 +21,9 @@ if (-not (Get-Command rsrc -ErrorAction SilentlyContinue) -and (Get-Command uv -
     Write-Host "Installing research-sources (rsrc)..." -ForegroundColor Yellow
     uv tool install research-sources
 }
+
+# Gemini API CLI (gemini-api)
+if (-not (Get-Command gemini-api -ErrorAction SilentlyContinue)) {
+    Write-Host "Installing gemini-api CLI..." -ForegroundColor Yellow
+    irm https://raw.githubusercontent.com/google-gemini/gemini-api-cli/main/scripts/install.ps1 | iex
+}

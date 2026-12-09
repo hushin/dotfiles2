@@ -72,6 +72,7 @@ dependencies:
     - cursor/plugins/pstack/skills/why
     - janestreet/agent_skills/socratic-tutor
     - SamuelZ12/research-sources/skills/research-sources
+    - google-gemini/gemini-skills/skills/gemini-api-cli
   mcp: []
 includes: auto
 scripts: {}

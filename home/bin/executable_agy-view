@@ -20,7 +20,7 @@ from typing import Any
 
 
 BRAIN_DIR = Path(
-    os.environ.get("ANTIGRAVITY_APP_DATA_DIR", Path.home() / ".gemini" / "antigravity-cli")
+    os.environ.get("ANTIGRAVITY_APP_DATA_DIR") or (Path.home() / ".gemini" / "antigravity-cli")
 ) / "brain"
 DEFAULT_OUT_DIR = Path(tempfile.gettempdir()) / "agy-view"
 
@@ -83,6 +83,8 @@ def parse_agy_conversations_list(limit: int = 50) -> list[dict[str, str]]:
             [agy_bin, "conversations", "list", "--limit", "0"],
             capture_output=True,
             text=True,
+            encoding="utf-8",
+            errors="replace",
             timeout=5,
             check=False,
         )
@@ -280,6 +282,8 @@ def resolve_target(args: argparse.Namespace) -> ConversationData:
             ],
             input="\n".join(lines),
             text=True,
+            encoding="utf-8",
+            errors="replace",
             capture_output=True,
             check=False,
         )
@@ -297,8 +301,8 @@ def resolve_target(args: argparse.Namespace) -> ConversationData:
     if args.target:
         target_path = Path(args.target).expanduser()
         if target_path.is_file():
-            if target_path.suffix == ".jsonl":
-                conv_id = target_path.parent.parent.parent.name
+            if target_path.suffix.lower() == ".jsonl":
+                conv_id = target_path.resolve().parent.parent.parent.name
                 return parse_transcript(target_path, conv_id)
             text = target_path.read_text(encoding="utf-8", errors="replace")
             return ConversationData(
@@ -409,6 +413,17 @@ def build_html(
 
 
 def open_in_browser(path: Path) -> None:
+    if sys.platform == "win32":
+        try:
+            os.startfile(str(path.resolve()))  # type: ignore[attr-defined]
+        except OSError as exc:
+            print(
+                f"agy-view: failed to open in browser: {exc}\nHTML saved at: {path}",
+                file=sys.stderr,
+            )
+            sys.exit(1)
+        return
+
     opener = None
     if sys.platform == "darwin":
         opener = shutil.which("open")
@@ -425,6 +440,8 @@ def open_in_browser(path: Path) -> None:
             stdout=subprocess.DEVNULL,
             stderr=subprocess.PIPE,
             text=True,
+            encoding="utf-8",
+            errors="replace",
             start_new_session=True,
         )
     except OSError as exc:
@@ -458,7 +475,20 @@ def print_list(limit: int) -> None:
         print(f"{it['id'][:8]:<10} {it['modified']:<17} {it['title']}")
 
 
+def configure_stdio() -> None:
+    if sys.platform != "win32":
+        return
+    for stream in (sys.stdin, sys.stdout, sys.stderr):
+        reconfigure = getattr(stream, "reconfigure", None)
+        if callable(reconfigure):
+            try:
+                reconfigure(encoding="utf-8", errors="replace")
+            except Exception:
+                pass
+
+
 def main() -> None:
+    configure_stdio()
     parser = argparse.ArgumentParser(
         prog="agy-view",
         description="Render agy Markdown responses as clean, readable HTML and open in browser.",
@@ -503,7 +533,7 @@ def main() -> None:
         "-o",
         "--out",
         type=Path,
-        help="Output HTML path (default: /tmp/agy-view/<id>.html)",
+        help=f"Output HTML path (default: {DEFAULT_OUT_DIR / '<id>.html'})",
     )
     parser.add_argument(
         "--no-open",

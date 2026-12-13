@@ -16,5 +16,5 @@ Render the current conversation's response as HTML and open it with `agy-view`.
    - Earlier response requested: `agy-view -n <N>` (2 = previous, etc.)
    - Specific Markdown file requested: `agy-view <path>`
    `agy-view` automatically targets the current session via `ANTIGRAVITY_CONVERSATION_ID`.
-2. If `agy-view` is not found in the sandbox or browser launch fails (e.g., `~/bin` not mounted or WSL `xdg-open` / `rundll32.exe` blocked), retry the same `agy-view` command with `BypassSandbox: true`.
+2. If `agy-view` fails in the sandbox (e.g., command not found, `~/bin` / Python access denied, or browser launch blocked on WSL/Windows/macOS), retry the same `agy-view` command with `BypassSandbox: true`.
 3. Reply in one line with the generated HTML file path.

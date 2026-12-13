@@ -1,9 +1,9 @@
 {
-  "lastChangelogVersion": "1.5.2",
+  "lastChangelogVersion": "1.10.0",
   "theme": "dark",
-  "defaultProvider": "deploy",
-  "defaultModel": "deepseek-ai/deepseek-v4.1-flash-1017",
-  "defaultThinkingLevel": "max",
+  "defaultProvider": "google-ai-ultra",
+  "defaultModel": "gemini-4-neon",
+  "defaultThinkingLevel": "high",
   "packages": [
     "npm:pi-web-access",
     "npm:pi-sub-agent"

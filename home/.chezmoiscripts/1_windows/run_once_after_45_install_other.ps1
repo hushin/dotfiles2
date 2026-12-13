@@ -1,4 +1,13 @@
-﻿# Claude Code のインストール確認とインストール
+﻿# pwsh 7 から chezmoi を実行すると PSModulePath が継承され、Windows PowerShell 5.1 で
+# Microsoft.PowerShell.Utility が 7.x 側で解決されて New-Guid 等が使えなくなるため初期化する
+if ($PSVersionTable.PSEdition -eq "Desktop") {
+    $env:PSModulePath = "$env:USERPROFILE\Documents\WindowsPowerShell\Modules;" +
+        [System.Environment]::GetEnvironmentVariable("PSModulePath", "Machine")
+    Remove-Module Microsoft.PowerShell.Utility -Force -ErrorAction SilentlyContinue
+    Import-Module Microsoft.PowerShell.Utility
+}
+
+# Claude Code のインストール確認とインストール
 if (-not (Get-Command claude -ErrorAction SilentlyContinue)) {
     Write-Host "Claude Code がインストールされていません。インストールを開始します..." -ForegroundColor Yellow
     irm https://claude.ai/install.ps1 | iex

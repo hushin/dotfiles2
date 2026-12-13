@@ -1,0 +1,1639 @@
+#!/usr/bin/env python3
+"""agy-view: Render Antigravity CLI (agy) Markdown responses as readable HTML."""
+
+from __future__ import annotations
+
+import argparse
+import glob
+import html
+import json
+import os
+import re
+import shutil
+import subprocess
+import sys
+import tempfile
+from dataclasses import dataclass, field
+from datetime import datetime, timezone
+from pathlib import Path
+from typing import Any
+
+
+BRAIN_DIR = Path(
+    os.environ.get("ANTIGRAVITY_APP_DATA_DIR", Path.home() / ".gemini" / "antigravity-cli")
+) / "brain"
+DEFAULT_OUT_DIR = Path(tempfile.gettempdir()) / "agy-view"
+
+USER_REQUEST_RE = re.compile(r"<USER_REQUEST>\s*(.*?)\s*</USER_REQUEST>", re.DOTALL)
+
+
+@dataclass
+class Message:
+    role: str  # "user" | "assistant"
+    content: str
+    created_at: str = ""
+    model: str = ""
+    step_index: int = 0
+    is_intermediate: bool = False
+
+
+@dataclass
+class ConversationData:
+    conv_id: str
+    title: str
+    source_path: str
+    messages: list[Message] = field(default_factory=list)
+    is_single_doc: bool = False
+
+
+def clean_user_content(raw: str) -> str:
+    m = USER_REQUEST_RE.search(raw)
+    if m:
+        return m.group(1).strip()
+    return raw.strip()
+
+
+def format_timestamp(iso_str: str) -> str:
+    if not iso_str:
+        return ""
+    try:
+        dt = datetime.fromisoformat(iso_str.replace("Z", "+00:00"))
+        local_dt = dt.astimezone()
+        return local_dt.strftime("%Y-%m-%d %H:%M:%S")
+    except Exception:
+        return iso_str
+
+
+def find_transcript_for_conv(conv_id: str) -> Path | None:
+    logs_dir = BRAIN_DIR / conv_id / ".system_generated" / "logs"
+    for name in ("transcript_full.jsonl", "transcript.jsonl"):
+        p = logs_dir / name
+        if p.is_file():
+            return p
+    return None
+
+
+def parse_agy_conversations_list(limit: int = 50) -> list[dict[str, str]]:
+    """Parse `agy conversations list --limit 0` and return newest first."""
+    agy_bin = shutil.which("agy")
+    if not agy_bin:
+        return []
+    try:
+        res = subprocess.run(
+            [agy_bin, "conversations", "list", "--limit", "0"],
+            capture_output=True,
+            text=True,
+            timeout=5,
+            check=False,
+        )
+        if res.returncode != 0:
+            return []
+    except Exception:
+        return []
+
+    items: list[dict[str, str]] = []
+    # Example line:
+    # 31988519-5433-404e-97f5-6dc160437904  13.8 MB  2026-12-13 22:26  active  Agy Markdown HTML 変換コマンド
+    line_re = re.compile(
+        r"^([0-9a-f-]{8,})\s+\S+\s+\S+\s+(\d{4}-\d{2}-\d{2}\s+\d{2}:\d{2})\s+(\S+)\s*(.*)$"
+    )
+    for line in res.stdout.splitlines():
+        m = line_re.match(line.strip())
+        if m:
+            items.append(
+                {
+                    "id": m.group(1),
+                    "modified": m.group(2),
+                    "status": m.group(3),
+                    "title": m.group(4).strip() or "(untitled)",
+                }
+            )
+    items.sort(key=lambda it: it["modified"], reverse=True)
+    return items[:limit] if limit > 0 else items
+
+
+def scan_brain_conversations(limit: int = 50) -> list[dict[str, str]]:
+    """Fallback scan of brain directory sorted by transcript mtime descending."""
+    if not BRAIN_DIR.is_dir():
+        return []
+    found: list[tuple[float, str, Path]] = []
+    for entry in BRAIN_DIR.iterdir():
+        if not entry.is_dir():
+            continue
+        tp = find_transcript_for_conv(entry.name)
+        if tp is not None:
+            try:
+                mtime = tp.stat().st_mtime
+            except OSError:
+                continue
+            found.append((mtime, entry.name, tp))
+    found.sort(key=lambda x: x[0], reverse=True)
+
+    results: list[dict[str, str]] = []
+    for mtime, conv_id, tp in found[:limit]:
+        title = extract_first_user_line(tp) or "(untitled)"
+        dt_str = datetime.fromtimestamp(mtime).strftime("%Y-%m-%d %H:%M")
+        results.append(
+            {
+                "id": conv_id,
+                "modified": dt_str,
+                "status": "-",
+                "title": title,
+            }
+        )
+    return results
+
+
+def extract_first_user_line(transcript_path: Path) -> str:
+    try:
+        with transcript_path.open("r", encoding="utf-8", errors="replace") as fp:
+            for line in fp:
+                line = line.strip()
+                if not line:
+                    continue
+                try:
+                    d = json.loads(line)
+                except json.JSONDecodeError:
+                    continue
+                if d.get("type") == "USER_INPUT" and d.get("content"):
+                    text = clean_user_content(str(d["content"]))
+                    first = next((l.strip() for l in text.splitlines() if l.strip()), "")
+                    if first:
+                        return first[:64] + ("…" if len(first) > 64 else "")
+    except OSError:
+        pass
+    return ""
+
+
+def get_conversation_list(limit: int = 50) -> list[dict[str, str]]:
+    items = parse_agy_conversations_list(limit=0)
+    if items:
+        with_mtime: list[tuple[float, dict[str, str]]] = []
+        for it in items:
+            tp = find_transcript_for_conv(it["id"])
+            if tp is None:
+                continue
+            try:
+                mtime = tp.stat().st_mtime
+            except OSError:
+                mtime = 0.0
+            with_mtime.append((mtime, it))
+        with_mtime.sort(key=lambda pair: (pair[1]["modified"], pair[0]), reverse=True)
+        filtered = [it for _, it in with_mtime]
+        return filtered[:limit] if limit > 0 else filtered
+    return scan_brain_conversations(limit=limit)
+
+
+def parse_transcript(transcript_path: Path, conv_id: str, title: str = "") -> ConversationData:
+    messages: list[Message] = []
+    with transcript_path.open("r", encoding="utf-8", errors="replace") as fp:
+        for line in fp:
+            line = line.strip()
+            if not line:
+                continue
+            try:
+                d: dict[str, Any] = json.loads(line)
+            except json.JSONDecodeError:
+                continue
+
+            step_type = d.get("type", "")
+            content = d.get("content")
+            if not isinstance(content, str) or not content.strip():
+                continue
+
+            if step_type == "USER_INPUT":
+                cleaned = clean_user_content(content)
+                if cleaned:
+                    messages.append(
+                        Message(
+                            role="user",
+                            content=cleaned,
+                            created_at=format_timestamp(str(d.get("created_at", ""))),
+                            step_index=int(d.get("step_index", 0)),
+                        )
+                    )
+            elif step_type == "PLANNER_RESPONSE":
+                has_tools = bool(d.get("tool_calls"))
+                messages.append(
+                    Message(
+                        role="assistant",
+                        content=content.strip(),
+                        created_at=format_timestamp(str(d.get("created_at", ""))),
+                        model=str(d.get("model", "")),
+                        step_index=int(d.get("step_index", 0)),
+                        is_intermediate=has_tools,
+                    )
+                )
+
+    if not title:
+        for m in messages:
+            if m.role == "user":
+                first = next((l.strip() for l in m.content.splitlines() if l.strip()), "")
+                if first:
+                    title = first[:70] + ("…" if len(first) > 70 else "")
+                    break
+    if not title:
+        title = f"Conversation {conv_id[:8]}"
+
+    return ConversationData(
+        conv_id=conv_id,
+        title=title,
+        source_path=str(transcript_path),
+        messages=messages,
+        is_single_doc=False,
+    )
+
+
+def resolve_target(args: argparse.Namespace) -> ConversationData:
+    # 1. Stdin
+    if args.target == "-":
+        text = sys.stdin.read()
+        if not text.strip():
+            sys.exit("agy-view: stdin is empty")
+        return ConversationData(
+            conv_id="stdin",
+            title="stdin",
+            source_path="<stdin>",
+            messages=[Message(role="assistant", content=text.strip())],
+            is_single_doc=True,
+        )
+
+    # 2. Interactive fzf picker
+    if args.pick:
+        items = get_conversation_list(limit=100)
+        if not items:
+            sys.exit("agy-view: no conversations found")
+        fzf_bin = shutil.which("fzf")
+        if not fzf_bin:
+            sys.exit("agy-view: fzf is required for --pick (use --list to inspect IDs)")
+        lines = [
+            f"{it['id'][:8]}\t{it['modified']}\t{it['title']}\t{it['id']}" for it in items
+        ]
+        res = subprocess.run(
+            [
+                fzf_bin,
+                "--delimiter=\t",
+                "--with-nth=1,2,3",
+                "--prompt=agy conversation> ",
+                "--height=50%",
+                "--reverse",
+            ],
+            input="\n".join(lines),
+            text=True,
+            capture_output=True,
+            check=False,
+        )
+        if res.returncode != 0 or not res.stdout.strip():
+            sys.exit(0)
+        parts = res.stdout.strip().split("\t")
+        conv_id = parts[-1]
+        title = parts[2] if len(parts) >= 3 else ""
+        tp = find_transcript_for_conv(conv_id)
+        if tp is None:
+            sys.exit(f"agy-view: transcript not found for {conv_id}")
+        return parse_transcript(tp, conv_id, title=title)
+
+    # 3. Explicit target (file path or conversation ID / prefix)
+    if args.target:
+        target_path = Path(args.target).expanduser()
+        if target_path.is_file():
+            if target_path.suffix == ".jsonl":
+                conv_id = target_path.parent.parent.parent.name
+                return parse_transcript(target_path, conv_id)
+            text = target_path.read_text(encoding="utf-8", errors="replace")
+            return ConversationData(
+                conv_id=target_path.stem,
+                title=target_path.name,
+                source_path=str(target_path.resolve()),
+                messages=[Message(role="assistant", content=text.strip())],
+                is_single_doc=True,
+            )
+
+        # Match conversation ID (exact or prefix)
+        matches: list[Path] = []
+        if BRAIN_DIR.is_dir():
+            for entry in BRAIN_DIR.iterdir():
+                if entry.is_dir() and entry.name.startswith(args.target):
+                    tp = find_transcript_for_conv(entry.name)
+                    if tp is not None:
+                        matches.append(tp)
+        if len(matches) == 1:
+            conv_id = matches[0].parent.parent.parent.name
+            title_map = {it["id"]: it["title"] for it in parse_agy_conversations_list(limit=100)}
+            return parse_transcript(matches[0], conv_id, title=title_map.get(conv_id, ""))
+        if len(matches) > 1:
+            ids = ", ".join(m.parent.parent.parent.name[:12] for m in matches[:5])
+            sys.exit(f"agy-view: ambiguous conversation prefix '{args.target}': {ids}")
+        sys.exit(f"agy-view: file or conversation not found: {args.target}")
+
+    # 4. Current conversation from environment (when invoked inside agy / /view skill)
+    env_conv_id = os.environ.get("ANTIGRAVITY_CONVERSATION_ID", "").strip()
+    if env_conv_id:
+        tp = find_transcript_for_conv(env_conv_id)
+        if tp is not None:
+            return parse_transcript(tp, env_conv_id)
+
+    # 5. Most recent conversation with at least one assistant response
+    items = get_conversation_list(limit=30)
+    for it in items:
+        tp = find_transcript_for_conv(it["id"])
+        if tp is None:
+            continue
+        data = parse_transcript(tp, it["id"], title=it.get("title", ""))
+        if any(m.role == "assistant" for m in data.messages):
+            return data
+
+    # Fallback: scan brain directly if agy conversations list was empty or unavailable
+    for it in scan_brain_conversations(limit=30):
+        tp = find_transcript_for_conv(it["id"])
+        if tp is None:
+            continue
+        data = parse_transcript(tp, it["id"], title=it.get("title", ""))
+        if any(m.role == "assistant" for m in data.messages):
+            return data
+
+    sys.exit("agy-view: no agy transcript with responses found")
+
+
+def select_target_response_index(
+    messages: list[Message], nth: int, include_intermediate: bool
+) -> int:
+    """Return index in `messages` for the Nth-from-last assistant response (1-indexed)."""
+    if include_intermediate:
+        candidates = [i for i, m in enumerate(messages) if m.role == "assistant"]
+    else:
+        candidates = [
+            i for i, m in enumerate(messages) if m.role == "assistant" and not m.is_intermediate
+        ]
+        if not candidates:
+            candidates = [i for i, m in enumerate(messages) if m.role == "assistant"]
+
+    if not candidates:
+        return -1
+
+    idx = max(0, len(candidates) - max(1, nth))
+    return candidates[idx]
+
+
+def build_html(
+    conv: ConversationData,
+    selected_idx: int,
+    initial_mode: str,
+) -> str:
+    payload = {
+        "convId": conv.conv_id,
+        "title": conv.title,
+        "sourcePath": conv.source_path,
+        "isSingleDoc": conv.is_single_doc,
+        "initialMode": "single" if conv.is_single_doc else initial_mode,
+        "selectedIndex": selected_idx,
+        "messages": [
+            {
+                "role": m.role,
+                "content": m.content,
+                "createdAt": m.created_at,
+                "model": m.model,
+                "stepIndex": m.step_index,
+                "isIntermediate": m.is_intermediate,
+            }
+            for m in conv.messages
+        ],
+    }
+    # Escape closing script tag sequences safely inside JSON script block
+    json_blob = json.dumps(payload, ensure_ascii=False).replace("</", "<\\/")
+    safe_title = html.escape(conv.title)
+
+    return HTML_TEMPLATE.replace("__PAGE_TITLE__", safe_title).replace(
+        "__PAYLOAD_JSON__", json_blob
+    )
+
+
+def open_in_browser(path: Path) -> None:
+    opener = None
+    if sys.platform == "darwin":
+        opener = shutil.which("open")
+    else:
+        opener = shutil.which("xdg-open")
+
+    if not opener:
+        print(f"agy-view: browser opener not found; HTML saved at:\n{path}", file=sys.stderr)
+        return
+
+    try:
+        proc = subprocess.Popen(
+            [opener, str(path)],
+            stdout=subprocess.DEVNULL,
+            stderr=subprocess.PIPE,
+            text=True,
+            start_new_session=True,
+        )
+    except OSError as exc:
+        print(
+            f"agy-view: failed to launch '{opener}': {exc}\nHTML saved at: {path}",
+            file=sys.stderr,
+        )
+        sys.exit(1)
+
+    try:
+        _, err = proc.communicate(timeout=2.0)
+        if proc.returncode != 0:
+            detail = (err or "").strip()
+            msg = f"agy-view: '{opener}' exited with {proc.returncode}"
+            if detail:
+                msg += f": {detail}"
+            print(f"{msg}\nHTML saved at: {path}", file=sys.stderr)
+            sys.exit(proc.returncode)
+    except subprocess.TimeoutExpired:
+        # Opener is still running in the background (normal on some desktops)
+        pass
+
+
+def print_list(limit: int) -> None:
+    items = get_conversation_list(limit=limit)
+    if not items:
+        print("No conversations found.")
+        return
+    print(f"{'ID':<10} {'MODIFIED':<17} {'TITLE'}")
+    for it in items:
+        print(f"{it['id'][:8]:<10} {it['modified']:<17} {it['title']}")
+
+
+def main() -> None:
+    parser = argparse.ArgumentParser(
+        prog="agy-view",
+        description="Render agy Markdown responses as clean, readable HTML and open in browser.",
+    )
+    parser.add_argument(
+        "target",
+        nargs="?",
+        help="Conversation ID (or prefix), transcript .jsonl, Markdown file, or '-' for stdin",
+    )
+    parser.add_argument(
+        "-a",
+        "--all",
+        action="store_true",
+        help="Show the full conversation by default (instead of latest response only)",
+    )
+    parser.add_argument(
+        "-n",
+        "--nth",
+        type=int,
+        default=1,
+        help="Select Nth response from the end (1=latest, 2=previous, ...)",
+    )
+    parser.add_argument(
+        "-p",
+        "--pick",
+        action="store_true",
+        help="Interactively select a conversation using fzf",
+    )
+    parser.add_argument(
+        "-l",
+        "--list",
+        action="store_true",
+        help="List recent conversations and exit",
+    )
+    parser.add_argument(
+        "--limit",
+        type=int,
+        default=20,
+        help="Number of conversations to show with --list (default: 20)",
+    )
+    parser.add_argument(
+        "-o",
+        "--out",
+        type=Path,
+        help="Output HTML path (default: /tmp/agy-view/<id>.html)",
+    )
+    parser.add_argument(
+        "--no-open",
+        action="store_true",
+        help="Generate HTML without opening browser; print file path",
+    )
+    parser.add_argument(
+        "--include-intermediate",
+        action="store_true",
+        help="Include intermediate tool-call messages when picking latest response",
+    )
+    parser.add_argument(
+        "--raw",
+        action="store_true",
+        help="Print extracted Markdown to stdout instead of generating HTML",
+    )
+
+    args = parser.parse_args()
+
+    if args.list:
+        print_list(args.limit)
+        return
+
+    conv = resolve_target(args)
+    if not conv.messages:
+        sys.exit("agy-view: selected conversation has no text messages")
+
+    selected_idx = select_target_response_index(
+        conv.messages, nth=args.nth, include_intermediate=args.include_intermediate
+    )
+    if selected_idx < 0:
+        selected_idx = len(conv.messages) - 1
+
+    if args.raw:
+        if args.all and not conv.is_single_doc:
+            parts = []
+            for m in conv.messages:
+                label = "User" if m.role == "user" else "Assistant"
+                parts.append(f"## {label}\n\n{m.content}")
+            print("\n\n---\n\n".join(parts))
+        else:
+            print(conv.messages[selected_idx].content)
+        return
+
+    initial_mode = "all" if args.all else "single"
+    html_text = build_html(conv, selected_idx=selected_idx, initial_mode=initial_mode)
+
+    if args.out:
+        out_path = args.out.expanduser().resolve()
+        out_path.parent.mkdir(parents=True, exist_ok=True)
+    else:
+        DEFAULT_OUT_DIR.mkdir(parents=True, exist_ok=True)
+        safe_id = re.sub(r"[^A-Za-z0-9._-]+", "_", conv.conv_id)[:48] or "latest"
+        out_path = DEFAULT_OUT_DIR / f"{safe_id}.html"
+
+    out_path.write_text(html_text, encoding="utf-8")
+
+    if args.no_open:
+        print(out_path)
+    else:
+        open_in_browser(out_path)
+        print(out_path)
+
+
+HTML_TEMPLATE = r"""<!DOCTYPE html>
+<html lang="ja">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>__PAGE_TITLE__ — agy-view</title>
+<link id="hljs-light" rel="stylesheet" href="https://cdn.jsdelivr.net/npm/@highlightjs/cdn-assets@11/styles/github.min.css">
+<link id="hljs-dark" rel="stylesheet" href="https://cdn.jsdelivr.net/npm/@highlightjs/cdn-assets@11/styles/github-dark.min.css" disabled>
+<link rel="stylesheet" href="https://cdn.jsdelivr.net/npm/katex@0.16/dist/katex.min.css">
+<style>
+  :root {
+    --bg: #f6f8fa;
+    --surface: #ffffff;
+    --surface-subtle: #f3f5f8;
+    --border: #d8dee4;
+    --border-subtle: #e8ecf0;
+    --text: #1f2328;
+    --text-muted: #59636e;
+    --accent: #0969da;
+    --accent-soft: rgba(9, 105, 218, 0.10);
+    --code-bg: #f3f5f8;
+    --pre-bg: #f6f8fa;
+    --quote-bg: #f6f8fa;
+    --quote-border: #8c959f;
+    --user-bg: #eef5ff;
+    --user-border: #b6d4fe;
+    --badge-bg: #eaeef2;
+    --shadow: 0 1px 3px rgba(31, 35, 40, 0.06);
+    --content-max: 800px;
+    --sidebar-w: 270px;
+    --header-h: 54px;
+    --font-sans: -apple-system, BlinkMacSystemFont, "Segoe UI", "Hiragino Sans", "Hiragino Kaku Gothic ProN", "Yu Gothic UI", "Noto Sans JP", Meiryo, sans-serif;
+    --font-mono: ui-monospace, SFMono-Regular, "SF Mono", Menlo, Consolas, "Liberation Mono", "Noto Sans Mono CJK JP", monospace;
+  }
+
+  [data-theme="dark"] {
+    --bg: #0d1117;
+    --surface: #141920;
+    --surface-subtle: #1c222b;
+    --border: #30363d;
+    --border-subtle: #21262d;
+    --text: #e6edf3;
+    --text-muted: #8b949e;
+    --accent: #58a6ff;
+    --accent-soft: rgba(88, 166, 255, 0.14);
+    --code-bg: #1c222b;
+    --pre-bg: #0d1117;
+    --quote-bg: #161b22;
+    --quote-border: #484f58;
+    --user-bg: #132238;
+    --user-border: #1f4068;
+    --badge-bg: #21262d;
+    --shadow: 0 1px 4px rgba(0, 0, 0, 0.35);
+  }
+
+  body.wide {
+    --content-max: 1180px;
+  }
+
+  * {
+    box-sizing: border-box;
+  }
+
+  html {
+    scroll-behavior: smooth;
+    scroll-padding-top: calc(var(--header-h) + 20px);
+  }
+
+  body {
+    margin: 0;
+    background: var(--bg);
+    color: var(--text);
+    font-family: var(--font-sans);
+    font-size: 15.5px;
+    line-height: 1.8;
+    -webkit-font-smoothing: antialiased;
+  }
+
+  /* Header */
+  .topbar {
+    position: sticky;
+    top: 0;
+    z-index: 40;
+    height: var(--header-h);
+    display: flex;
+    align-items: center;
+    justify-content: space-between;
+    gap: 12px;
+    padding: 0 16px;
+    background: var(--surface);
+    border-bottom: 1px solid var(--border);
+    box-shadow: var(--shadow);
+  }
+
+  .topbar-left {
+    display: flex;
+    align-items: center;
+    gap: 10px;
+    min-width: 0;
+    flex: 1;
+  }
+
+  .doc-title {
+    font-size: 14.5px;
+    font-weight: 600;
+    white-space: nowrap;
+    overflow: hidden;
+    text-overflow: ellipsis;
+  }
+
+  .doc-meta {
+    font-size: 12px;
+    color: var(--text-muted);
+    white-space: nowrap;
+    flex-shrink: 0;
+  }
+
+  .topbar-actions {
+    display: flex;
+    align-items: center;
+    gap: 6px;
+    flex-shrink: 0;
+  }
+
+  .seg {
+    display: inline-flex;
+    background: var(--surface-subtle);
+    border: 1px solid var(--border);
+    border-radius: 7px;
+    padding: 2px;
+  }
+
+  .seg button {
+    border: none;
+    background: transparent;
+    color: var(--text-muted);
+    font: inherit;
+    font-size: 12.5px;
+    font-weight: 500;
+    padding: 4px 10px;
+    border-radius: 5px;
+    cursor: pointer;
+    transition: background 0.15s, color 0.15s;
+  }
+
+  .seg button.active {
+    background: var(--surface);
+    color: var(--text);
+    box-shadow: 0 1px 2px rgba(0, 0, 0, 0.08);
+  }
+
+  .btn {
+    display: inline-flex;
+    align-items: center;
+    gap: 5px;
+    border: 1px solid var(--border);
+    background: var(--surface);
+    color: var(--text);
+    font: inherit;
+    font-size: 12.5px;
+    font-weight: 500;
+    padding: 5px 10px;
+    border-radius: 7px;
+    cursor: pointer;
+    white-space: nowrap;
+    transition: background 0.15s, border-color 0.15s;
+  }
+
+  .btn:hover {
+    background: var(--surface-subtle);
+  }
+
+  .btn.active {
+    border-color: var(--accent);
+    color: var(--accent);
+    background: var(--accent-soft);
+  }
+
+  /* Layout */
+  .layout {
+    display: flex;
+    min-height: calc(100vh - var(--header-h));
+  }
+
+  .sidebar {
+    position: sticky;
+    top: var(--header-h);
+    height: calc(100vh - var(--header-h));
+    width: var(--sidebar-w);
+    flex-shrink: 0;
+    overflow-y: auto;
+    padding: 18px 14px 28px;
+    background: var(--surface);
+    border-right: 1px solid var(--border-subtle);
+    transition: margin-left 0.2s ease;
+  }
+
+  body.toc-hidden .sidebar {
+    margin-left: calc(var(--sidebar-w) * -1);
+  }
+
+  .toc-heading {
+    font-size: 11px;
+    font-weight: 700;
+    text-transform: uppercase;
+    letter-spacing: 0.06em;
+    color: var(--text-muted);
+    margin: 0 0 10px 8px;
+  }
+
+  .toc-list {
+    list-style: none;
+    margin: 0;
+    padding: 0;
+  }
+
+  .toc-item a {
+    display: block;
+    padding: 4px 8px;
+    border-radius: 6px;
+    color: var(--text-muted);
+    text-decoration: none;
+    font-size: 13px;
+    line-height: 1.45;
+    overflow: hidden;
+    text-overflow: ellipsis;
+    white-space: nowrap;
+    border-left: 2px solid transparent;
+  }
+
+  .toc-item a:hover {
+    color: var(--text);
+    background: var(--surface-subtle);
+  }
+
+  .toc-item a.active {
+    color: var(--accent);
+    background: var(--accent-soft);
+    border-left-color: var(--accent);
+    font-weight: 600;
+  }
+
+  .toc-item.lvl-1 a { font-weight: 600; color: var(--text); }
+  .toc-item.lvl-2 a { padding-left: 16px; }
+  .toc-item.lvl-3 a { padding-left: 26px; font-size: 12.5px; }
+  .toc-item.toc-turn a {
+    margin-top: 8px;
+    font-weight: 600;
+    color: var(--text);
+  }
+  .toc-empty {
+    font-size: 12.5px;
+    color: var(--text-muted);
+    padding: 4px 8px;
+  }
+
+  .main {
+    flex: 1;
+    min-width: 0;
+    padding: 28px 28px 72px;
+  }
+
+  .container {
+    max-width: var(--content-max);
+    margin: 0 auto;
+    transition: max-width 0.2s ease;
+  }
+
+  /* Message Cards */
+  .doc-card {
+    background: var(--surface);
+    border: 1px solid var(--border-subtle);
+    border-radius: 12px;
+    padding: 32px 38px;
+    box-shadow: var(--shadow);
+  }
+
+  .turn {
+    margin-bottom: 22px;
+  }
+
+  .turn-header {
+    display: flex;
+    align-items: center;
+    justify-content: space-between;
+    gap: 8px;
+    margin-bottom: 10px;
+    padding-bottom: 8px;
+    border-bottom: 1px solid var(--border-subtle);
+    font-size: 12.5px;
+    color: var(--text-muted);
+  }
+
+  .turn-role {
+    display: inline-flex;
+    align-items: center;
+    gap: 6px;
+    font-weight: 700;
+    color: var(--text);
+  }
+
+  .badge {
+    display: inline-block;
+    font-size: 11px;
+    font-weight: 600;
+    padding: 1px 7px;
+    border-radius: 999px;
+    background: var(--badge-bg);
+    color: var(--text-muted);
+  }
+
+  .turn-user .doc-card {
+    background: var(--user-bg);
+    border-color: var(--user-border);
+    padding: 18px 24px;
+  }
+
+  .turn-intermediate .doc-card {
+    opacity: 0.88;
+    border-style: dashed;
+  }
+
+  .turn-selected .doc-card {
+    border-color: var(--accent);
+  }
+
+  /* Response pager in single mode */
+  .single-nav {
+    display: flex;
+    align-items: center;
+    justify-content: space-between;
+    gap: 10px;
+    margin-bottom: 14px;
+    font-size: 12.5px;
+    color: var(--text-muted);
+  }
+
+  .single-nav-btns {
+    display: flex;
+    align-items: center;
+    gap: 6px;
+  }
+
+  /* Markdown Typography */
+  .md-body > *:first-child { margin-top: 0; }
+  .md-body > *:last-child { margin-bottom: 0; }
+
+  .md-body h1, .md-body h2, .md-body h3, .md-body h4 {
+    font-weight: 700;
+    line-height: 1.35;
+    margin: 1.6em 0 0.65em;
+    color: var(--text);
+    letter-spacing: -0.01em;
+  }
+
+  .md-body h1 {
+    font-size: 1.75em;
+    padding-bottom: 0.35em;
+    border-bottom: 1px solid var(--border);
+  }
+
+  .md-body h2 {
+    font-size: 1.4em;
+    padding-bottom: 0.25em;
+    border-bottom: 1px solid var(--border-subtle);
+  }
+
+  .md-body h3 { font-size: 1.16em; }
+  .md-body h4 { font-size: 1.02em; }
+
+  .md-body p {
+    margin: 0 0 1em;
+  }
+
+  .md-body ul, .md-body ol {
+    margin: 0 0 1em;
+    padding-left: 1.65em;
+  }
+
+  .md-body li {
+    margin: 0.3em 0;
+  }
+
+  .md-body li > p {
+    margin: 0.35em 0;
+  }
+
+  .md-body a {
+    color: var(--accent);
+    text-decoration: none;
+  }
+
+  .md-body a:hover {
+    text-decoration: underline;
+  }
+
+  .md-body hr {
+    border: none;
+    border-top: 1px solid var(--border);
+    margin: 1.8em 0;
+  }
+
+  .md-body blockquote {
+    margin: 1em 0;
+    padding: 0.7em 1.1em;
+    background: var(--quote-bg);
+    border-left: 4px solid var(--quote-border);
+    border-radius: 0 6px 6px 0;
+    color: var(--text-muted);
+  }
+
+  .md-body blockquote > *:last-child { margin-bottom: 0; }
+
+  .md-body code {
+    font-family: var(--font-mono);
+    font-size: 0.87em;
+    background: var(--code-bg);
+    padding: 0.18em 0.42em;
+    border-radius: 5px;
+    word-break: break-word;
+  }
+
+  .code-wrap {
+    position: relative;
+    margin: 1.15em 0;
+    border: 1px solid var(--border);
+    border-radius: 8px;
+    overflow: hidden;
+    background: var(--pre-bg);
+  }
+
+  .code-bar {
+    display: flex;
+    align-items: center;
+    justify-content: space-between;
+    padding: 5px 12px;
+    background: var(--surface-subtle);
+    border-bottom: 1px solid var(--border-subtle);
+    font-family: var(--font-mono);
+    font-size: 11.5px;
+    color: var(--text-muted);
+  }
+
+  .code-copy {
+    border: 1px solid var(--border);
+    background: var(--surface);
+    color: var(--text-muted);
+    font-family: var(--font-sans);
+    font-size: 11.5px;
+    padding: 2px 8px;
+    border-radius: 5px;
+    cursor: pointer;
+  }
+
+  .code-copy:hover {
+    color: var(--text);
+  }
+
+  .code-wrap pre {
+    margin: 0;
+    padding: 14px 16px;
+    overflow-x: auto;
+    line-height: 1.55;
+    background: transparent !important;
+  }
+
+  .code-wrap pre code {
+    background: transparent !important;
+    padding: 0;
+    font-size: 13.5px;
+    word-break: normal;
+  }
+
+  .table-wrap {
+    margin: 1.2em 0;
+    overflow-x: auto;
+    border: 1px solid var(--border);
+    border-radius: 8px;
+  }
+
+  .md-body table {
+    width: 100%;
+    border-collapse: collapse;
+    font-size: 14px;
+    line-height: 1.6;
+  }
+
+  .md-body th, .md-body td {
+    padding: 9px 13px;
+    border-bottom: 1px solid var(--border-subtle);
+    border-right: 1px solid var(--border-subtle);
+    text-align: left;
+    vertical-align: top;
+  }
+
+  .md-body th:last-child, .md-body td:last-child { border-right: none; }
+  .md-body tr:last-child td { border-bottom: none; }
+
+  .md-body th {
+    background: var(--surface-subtle);
+    font-weight: 600;
+  }
+
+  .md-body tbody tr:nth-child(even) {
+    background: rgba(127, 127, 127, 0.04);
+  }
+
+  .md-body img {
+    max-width: 100%;
+    height: auto;
+    border-radius: 6px;
+  }
+
+  .md-body input[type="checkbox"] {
+    margin-right: 0.45em;
+    transform: translateY(1px);
+  }
+
+  .mermaid-box {
+    margin: 1.2em 0;
+    padding: 16px;
+    background: var(--surface-subtle);
+    border: 1px solid var(--border-subtle);
+    border-radius: 8px;
+    overflow-x: auto;
+    text-align: center;
+  }
+
+  .raw-pre {
+    margin: 0;
+    white-space: pre-wrap;
+    word-break: break-word;
+    font-family: var(--font-mono);
+    font-size: 13.5px;
+    line-height: 1.65;
+  }
+
+  .toast {
+    position: fixed;
+    right: 20px;
+    bottom: 20px;
+    z-index: 60;
+    padding: 8px 14px;
+    border-radius: 8px;
+    background: var(--text);
+    color: var(--surface);
+    font-size: 13px;
+    opacity: 0;
+    transform: translateY(6px);
+    transition: opacity 0.2s, transform 0.2s;
+    pointer-events: none;
+  }
+
+  .toast.show {
+    opacity: 1;
+    transform: translateY(0);
+  }
+
+  @media (max-width: 1024px) {
+    .sidebar {
+      position: fixed;
+      left: 0;
+      z-index: 35;
+      box-shadow: 4px 0 18px rgba(0, 0, 0, 0.15);
+    }
+    .doc-card {
+      padding: 22px 20px;
+    }
+    .main {
+      padding: 18px 14px 56px;
+    }
+    .doc-meta {
+      display: none;
+    }
+  }
+
+  @media print {
+    .topbar, .sidebar, .single-nav, .code-copy, .toast { display: none !important; }
+    body { background: #fff; color: #000; }
+    .main { padding: 0; }
+    .container { max-width: 100%; }
+    .doc-card { border: none; box-shadow: none; padding: 0; }
+  }
+</style>
+</head>
+<body>
+<header class="topbar">
+  <div class="topbar-left">
+    <button id="btn-toc" class="btn" title="目次の表示切替">☰ 目次</button>
+    <div id="doc-title" class="doc-title"></div>
+    <div id="doc-meta" class="doc-meta"></div>
+  </div>
+  <div class="topbar-actions">
+    <div id="mode-seg" class="seg" style="display:none;">
+      <button id="mode-single" type="button">最新</button>
+      <button id="mode-all" type="button">会話全体</button>
+    </div>
+    <button id="btn-width" class="btn" title="本文幅切替">幅</button>
+    <button id="btn-raw" class="btn" title="元の Markdown を表示">Raw</button>
+    <button id="btn-copy" class="btn" title="Markdown をコピー">コピー</button>
+    <button id="btn-theme" class="btn" title="ライト/ダーク切替">◐</button>
+  </div>
+</header>
+
+<div class="layout">
+  <aside class="sidebar">
+    <div class="toc-heading">Contents</div>
+    <ul id="toc-list" class="toc-list"></ul>
+  </aside>
+  <main class="main">
+    <div id="content-root" class="container"></div>
+  </main>
+</div>
+
+<div id="toast" class="toast"></div>
+
+<script id="agy-data" type="application/json">__PAYLOAD_JSON__</script>
+<script src="https://cdn.jsdelivr.net/npm/marked@15/marked.min.js"></script>
+<script src="https://cdn.jsdelivr.net/npm/dompurify@3/dist/purify.min.js"></script>
+<script src="https://cdn.jsdelivr.net/npm/@highlightjs/cdn-assets@11/highlight.min.js"></script>
+<script src="https://cdn.jsdelivr.net/npm/mermaid@11/dist/mermaid.min.js"></script>
+<script src="https://cdn.jsdelivr.net/npm/katex@0.16/dist/katex.min.js"></script>
+<script src="https://cdn.jsdelivr.net/npm/katex@0.16/dist/contrib/auto-render.min.js"></script>
+<script>
+(function () {
+  const data = JSON.parse(document.getElementById("agy-data").textContent);
+  const root = document.getElementById("content-root");
+  const tocList = document.getElementById("toc-list");
+  const titleEl = document.getElementById("doc-title");
+  const metaEl = document.getElementById("doc-meta");
+  const modeSeg = document.getElementById("mode-seg");
+  const btnSingle = document.getElementById("mode-single");
+  const btnAll = document.getElementById("mode-all");
+  const btnToc = document.getElementById("btn-toc");
+  const btnWidth = document.getElementById("btn-width");
+  const btnRaw = document.getElementById("btn-raw");
+  const btnCopy = document.getElementById("btn-copy");
+  const btnTheme = document.getElementById("btn-theme");
+  const toastEl = document.getElementById("toast");
+
+  const assistantIndices = data.messages
+    .map((m, i) => (m.role === "assistant" ? i : -1))
+    .filter((i) => i >= 0);
+
+  let state = {
+    mode: data.initialMode || "single",
+    selectedIdx: data.selectedIndex >= 0 ? data.selectedIndex : data.messages.length - 1,
+    raw: false,
+    wide: localStorage.getItem("agy-view-wide") === "1",
+    theme: localStorage.getItem("agy-view-theme") ||
+      (window.matchMedia && window.matchMedia("(prefers-color-scheme: dark)").matches ? "dark" : "light"),
+    tocHidden: window.innerWidth < 1024,
+  };
+
+  function showToast(msg) {
+    toastEl.textContent = msg;
+    toastEl.classList.add("show");
+    clearTimeout(showToast._t);
+    showToast._t = setTimeout(() => toastEl.classList.remove("show"), 1800);
+  }
+
+  function applyTheme() {
+    document.documentElement.setAttribute("data-theme", state.theme);
+    const l = document.getElementById("hljs-light");
+    const d = document.getElementById("hljs-dark");
+    if (l && d) {
+      l.disabled = state.theme === "dark";
+      d.disabled = state.theme !== "dark";
+    }
+    btnTheme.textContent = state.theme === "dark" ? "☀" : "☾";
+    localStorage.setItem("agy-view-theme", state.theme);
+  }
+
+  function applyLayoutPrefs() {
+    document.body.classList.toggle("wide", state.wide);
+    btnWidth.classList.toggle("active", state.wide);
+    document.body.classList.toggle("toc-hidden", state.tocHidden);
+    btnToc.classList.toggle("active", !state.tocHidden);
+    btnRaw.classList.toggle("active", state.raw);
+  }
+
+  function escapeHtml(s) {
+    return s
+      .replace(/&/g, "&amp;")
+      .replace(/</g, "&lt;")
+      .replace(/>/g, "&gt;")
+      .replace(/"/g, "&quot;");
+  }
+
+  function renderMarkdownToHtml(md) {
+    if (typeof window.marked === "undefined") {
+      return '<pre class="raw-pre">' + escapeHtml(md) + "</pre>";
+    }
+    marked.setOptions({ gfm: true, breaks: false });
+    const rawHtml = marked.parse(md);
+    if (typeof window.DOMPurify !== "undefined") {
+      return DOMPurify.sanitize(rawHtml, {
+        ADD_ATTR: ["target", "rel"],
+      });
+    }
+    return rawHtml;
+  }
+
+  function enhanceMarkdownElement(container) {
+    // External links in new tab
+    container.querySelectorAll("a[href]").forEach((a) => {
+      const href = a.getAttribute("href") || "";
+      if (/^https?:\/\//i.test(href)) {
+        a.setAttribute("target", "_blank");
+        a.setAttribute("rel", "noopener noreferrer");
+      }
+    });
+
+    // Wrap tables for horizontal scrolling
+    container.querySelectorAll("table").forEach((tbl) => {
+      if (tbl.parentElement && tbl.parentElement.classList.contains("table-wrap")) return;
+      const wrap = document.createElement("div");
+      wrap.className = "table-wrap";
+      tbl.parentNode.insertBefore(wrap, tbl);
+      wrap.appendChild(tbl);
+    });
+
+    // Code blocks: mermaid or syntax-highlighted card with copy button
+    container.querySelectorAll("pre").forEach((pre) => {
+      const code = pre.querySelector("code");
+      if (!code) return;
+      const cls = code.className || "";
+      const langMatch = cls.match(/language-([\w+-]+)/);
+      const lang = langMatch ? langMatch[1].toLowerCase() : "";
+
+      if (lang === "mermaid" && typeof window.mermaid !== "undefined") {
+        const box = document.createElement("div");
+        box.className = "mermaid-box";
+        const mEl = document.createElement("div");
+        mEl.className = "mermaid";
+        mEl.textContent = code.textContent || "";
+        box.appendChild(mEl);
+        pre.replaceWith(box);
+        return;
+      }
+
+      if (typeof window.hljs !== "undefined") {
+        try {
+          if (lang && hljs.getLanguage(lang)) {
+            code.innerHTML = hljs.highlight(code.textContent || "", { language: lang }).value;
+          } else {
+            hljs.highlightElement(code);
+          }
+        } catch (_) {}
+      }
+
+      const wrap = document.createElement("div");
+      wrap.className = "code-wrap";
+      const bar = document.createElement("div");
+      bar.className = "code-bar";
+      const label = document.createElement("span");
+      label.textContent = lang || "text";
+      const copyBtn = document.createElement("button");
+      copyBtn.type = "button";
+      copyBtn.className = "code-copy";
+      copyBtn.textContent = "Copy";
+      const rawText = code.textContent || "";
+      copyBtn.addEventListener("click", () => {
+        navigator.clipboard.writeText(rawText).then(() => {
+          copyBtn.textContent = "Copied";
+          setTimeout(() => (copyBtn.textContent = "Copy"), 1400);
+        });
+      });
+      bar.appendChild(label);
+      bar.appendChild(copyBtn);
+      pre.parentNode.insertBefore(wrap, pre);
+      wrap.appendChild(bar);
+      wrap.appendChild(pre);
+    });
+
+    // KaTeX math rendering
+    if (typeof window.renderMathInElement === "function") {
+      try {
+        renderMathInElement(container, {
+          delimiters: [
+            { left: "$$", right: "$$", display: true },
+            { left: "$", right: "$", display: false },
+            { left: "\\(", right: "\\)", display: false },
+            { left: "\\[", right: "\\]", display: true },
+          ],
+          ignoredTags: ["script", "noscript", "style", "textarea", "pre", "code"],
+          throwOnError: false,
+        });
+      } catch (_) {}
+    }
+  }
+
+  function runMermaid() {
+    if (typeof window.mermaid === "undefined") return;
+    const nodes = root.querySelectorAll(".mermaid");
+    if (!nodes.length) return;
+    try {
+      mermaid.initialize({
+        startOnLoad: false,
+        theme: state.theme === "dark" ? "dark" : "default",
+        securityLevel: "loose",
+      });
+      mermaid.run({ nodes: Array.from(nodes) });
+    } catch (_) {}
+  }
+
+  function getActiveMarkdownText() {
+    if (state.mode === "single" || data.isSingleDoc) {
+      const m = data.messages[state.selectedIdx];
+      return m ? m.content : "";
+    }
+    return data.messages
+      .map((m) => (m.role === "user" ? "## User\n\n" : "## Assistant\n\n") + m.content)
+      .join("\n\n---\n\n");
+  }
+
+  function buildToc() {
+    tocList.innerHTML = "";
+    const entries = [];
+    let hid = 0;
+
+    if (state.mode === "all" && !data.isSingleDoc) {
+      root.querySelectorAll(".turn").forEach((turnEl, idx) => {
+        const turnId = "turn-" + idx;
+        turnEl.id = turnId;
+        const roleLabel = turnEl.dataset.label || ("Turn " + (idx + 1));
+        entries.push({ id: turnId, text: roleLabel, cls: "toc-turn" });
+        turnEl.querySelectorAll(".md-body h1, .md-body h2").forEach((h) => {
+          const id = "h-" + (++hid);
+          h.id = id;
+          entries.push({
+            id,
+            text: h.textContent.trim(),
+            cls: h.tagName === "H1" ? "lvl-2" : "lvl-3",
+          });
+        });
+      });
+    } else {
+      root.querySelectorAll(".md-body h1, .md-body h2, .md-body h3").forEach((h) => {
+        const id = "h-" + (++hid);
+        h.id = id;
+        const lvl = h.tagName === "H1" ? "lvl-1" : h.tagName === "H2" ? "lvl-2" : "lvl-3";
+        entries.push({ id, text: h.textContent.trim(), cls: lvl });
+      });
+    }
+
+    if (!entries.length) {
+      const li = document.createElement("li");
+      li.className = "toc-empty";
+      li.textContent = "見出しはありません";
+      tocList.appendChild(li);
+      return;
+    }
+
+    const linkMap = new Map();
+    entries.forEach((e) => {
+      const li = document.createElement("li");
+      li.className = "toc-item " + e.cls;
+      const a = document.createElement("a");
+      a.href = "#" + e.id;
+      a.textContent = e.text;
+      a.title = e.text;
+      li.appendChild(a);
+      tocList.appendChild(li);
+      linkMap.set(e.id, a);
+    });
+
+    if (buildToc._observer) buildToc._observer.disconnect();
+    const observer = new IntersectionObserver(
+      (obsEntries) => {
+        const visible = obsEntries.filter((e) => e.isIntersecting);
+        if (!visible.length) return;
+        const topId = visible[0].target.id;
+        linkMap.forEach((a, id) => a.classList.toggle("active", id === topId));
+      },
+      { rootMargin: "-60px 0px -75% 0px", threshold: 0 }
+    );
+    entries.forEach((e) => {
+      const el = document.getElementById(e.id);
+      if (el) observer.observe(el);
+    });
+    buildToc._observer = observer;
+  }
+
+  function renderBody(el, mdText) {
+    if (state.raw) {
+      const pre = document.createElement("pre");
+      pre.className = "raw-pre";
+      pre.textContent = mdText;
+      el.appendChild(pre);
+    } else {
+      const div = document.createElement("div");
+      div.className = "md-body";
+      div.innerHTML = renderMarkdownToHtml(mdText);
+      enhanceMarkdownElement(div);
+      el.appendChild(div);
+    }
+  }
+
+  function render() {
+    titleEl.textContent = data.title;
+    root.innerHTML = "";
+
+    if (!data.isSingleDoc && data.messages.length > 1) {
+      modeSeg.style.display = "inline-flex";
+      btnSingle.classList.toggle("active", state.mode === "single");
+      btnAll.classList.toggle("active", state.mode === "all");
+      btnAll.textContent = "会話全体 (" + data.messages.length + ")";
+    }
+
+    if (state.mode === "single" || data.isSingleDoc) {
+      const m = data.messages[state.selectedIdx] || data.messages[data.messages.length - 1];
+      const charCount = m.content.length;
+      const parts = [];
+      if (m.createdAt) parts.push(m.createdAt);
+      if (m.model) parts.push(m.model);
+      parts.push(charCount.toLocaleString() + " chars");
+      metaEl.textContent = parts.join(" · ");
+
+      if (!data.isSingleDoc && assistantIndices.length > 1) {
+        const pos = assistantIndices.indexOf(state.selectedIdx);
+        const nav = document.createElement("div");
+        nav.className = "single-nav";
+        const info = document.createElement("span");
+        info.textContent =
+          "Response " + (pos >= 0 ? pos + 1 : 1) + " / " + assistantIndices.length +
+          (m.isIntermediate ? " (途中メッセージ)" : "");
+        const btns = document.createElement("div");
+        btns.className = "single-nav-btns";
+
+        const prevBtn = document.createElement("button");
+        prevBtn.className = "btn";
+        prevBtn.textContent = "← 前";
+        prevBtn.disabled = pos <= 0;
+        prevBtn.addEventListener("click", () => {
+          if (pos > 0) {
+            state.selectedIdx = assistantIndices[pos - 1];
+            render();
+            window.scrollTo(0, 0);
+          }
+        });
+
+        const nextBtn = document.createElement("button");
+        nextBtn.className = "btn";
+        nextBtn.textContent = "次 →";
+        nextBtn.disabled = pos < 0 || pos >= assistantIndices.length - 1;
+        nextBtn.addEventListener("click", () => {
+          if (pos >= 0 && pos < assistantIndices.length - 1) {
+            state.selectedIdx = assistantIndices[pos + 1];
+            render();
+            window.scrollTo(0, 0);
+          }
+        });
+
+        btns.appendChild(prevBtn);
+        btns.appendChild(nextBtn);
+        nav.appendChild(info);
+        nav.appendChild(btns);
+        root.appendChild(nav);
+      }
+
+      const card = document.createElement("article");
+      card.className = "doc-card";
+      renderBody(card, m.content);
+      root.appendChild(card);
+    } else {
+      const totalChars = data.messages.reduce((acc, m) => acc + m.content.length, 0);
+      metaEl.textContent = data.messages.length + " messages · " + totalChars.toLocaleString() + " chars";
+
+      let userNum = 0;
+      let asstNum = 0;
+      data.messages.forEach((m, i) => {
+        const wrap = document.createElement("section");
+        const cls = ["turn", m.role === "user" ? "turn-user" : "turn-assistant"];
+        if (m.isIntermediate) cls.push("turn-intermediate");
+        if (i === state.selectedIdx) cls.push("turn-selected");
+        wrap.className = cls.join(" ");
+
+        const label = m.role === "user"
+          ? "User #" + (++userNum)
+          : "Assistant #" + (++asstNum) + (m.isIntermediate ? " (途中)" : "");
+        wrap.dataset.label = label;
+
+        const card = document.createElement("article");
+        card.className = "doc-card";
+
+        const header = document.createElement("div");
+        header.className = "turn-header";
+        const left = document.createElement("div");
+        left.className = "turn-role";
+        left.textContent = label;
+        if (m.model) {
+          const b = document.createElement("span");
+          b.className = "badge";
+          b.textContent = m.model;
+          left.appendChild(b);
+        }
+        const right = document.createElement("span");
+        right.textContent = m.createdAt || "";
+        header.appendChild(left);
+        header.appendChild(right);
+
+        card.appendChild(header);
+        renderBody(card, m.content);
+        wrap.appendChild(card);
+        root.appendChild(wrap);
+      });
+    }
+
+    buildToc();
+    if (!state.raw) {
+      runMermaid();
+    }
+  }
+
+  btnSingle.addEventListener("click", () => {
+    state.mode = "single";
+    render();
+    window.scrollTo(0, 0);
+  });
+
+  btnAll.addEventListener("click", () => {
+    state.mode = "all";
+    render();
+  });
+
+  btnToc.addEventListener("click", () => {
+    state.tocHidden = !state.tocHidden;
+    applyLayoutPrefs();
+  });
+
+  btnWidth.addEventListener("click", () => {
+    state.wide = !state.wide;
+    localStorage.setItem("agy-view-wide", state.wide ? "1" : "0");
+    applyLayoutPrefs();
+  });
+
+  btnRaw.addEventListener("click", () => {
+    state.raw = !state.raw;
+    applyLayoutPrefs();
+    render();
+  });
+
+  btnCopy.addEventListener("click", () => {
+    navigator.clipboard.writeText(getActiveMarkdownText()).then(() => {
+      showToast("Markdown をコピーしました");
+    });
+  });
+
+  btnTheme.addEventListener("click", () => {
+    state.theme = state.theme === "dark" ? "light" : "dark";
+    applyTheme();
+    if (!state.raw && root.querySelector(".mermaid-box")) {
+      render();
+    }
+  });
+
+  applyTheme();
+  applyLayoutPrefs();
+  render();
+})();
+</script>
+</body>
+</html>
+"""
+
+
+if __name__ == "__main__":
+    main()

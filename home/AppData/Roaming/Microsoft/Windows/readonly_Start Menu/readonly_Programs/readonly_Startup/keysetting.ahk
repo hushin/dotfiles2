@@ -338,6 +338,7 @@ RAlt & 5:: ActivateOrRun("LINE.exe", EnvGet("LocalAppData") "\LINE\bin\LineLaunc
 RAlt & c:: ActivateOrRun("chrome.exe")
 RAlt & v:: ActivateOrRun("Code.exe")
 RAlt & e:: ActivateOrRun("emacs.exe", EnvGet("ProgramFiles") "\Emacs\emacs-30.2\bin\runemacs.exe")
+RAlt & h:: ActivateOrRun("herdr-app.exe", EnvGet("LocalAppData") "\Programs\herdr-app\herdr-app.exe")
 
 #HotIf WinActive("ahk_exe (Code.exe|Code - Insiders.exe)")
 ; Ctrl + ` でターミナルを開くように設定しておく

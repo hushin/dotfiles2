@@ -164,7 +164,7 @@ F14 & Space::#Space
 F14 & .::#.
 
 ;; Emacs like
-#HotIf !WinActive("ahk_exe (ubuntu2204|bash|emacs|WindowsTerminal).exe")
+#HotIf !WinActive("ahk_exe (ubuntu2204|bash|emacs|WindowsTerminal|herdr-app).exe")
 ^p:: Send("{Up}")
 ^n:: Send("{Down}")
 ^f:: Send("{Right}")

@@ -13,7 +13,6 @@ dependencies:
     - anthropics/claude-plugins-official/plugins/frontend-design
     - anthropics/claude-plugins-official/plugins/skill-creator
     - GoogleChrome/modern-web-guidance
-    - herdrdev/herdr/skills/herdr
     - cursor/plugins/pstack/skills/architect
     - cursor/plugins/pstack/skills/arena
     - cursor/plugins/pstack/skills/automate-me

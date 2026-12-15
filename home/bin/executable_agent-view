@@ -1,0 +1,2406 @@
+#!/usr/bin/env python3
+"""agent-view: Render AI coding agent (pi, agy, claude, codex) Markdown & Mermaid responses as readable HTML."""
+
+from __future__ import annotations
+
+import argparse
+import glob
+import html
+import json
+import os
+import re
+import shutil
+import subprocess
+import sys
+import tempfile
+from dataclasses import dataclass, field
+from datetime import datetime
+from pathlib import Path
+from typing import Any
+
+
+HOME = Path.home()
+PI_SESSIONS_DIR = HOME / ".pi" / "agent" / "sessions"
+CLAUDE_PROJECTS_DIR = HOME / ".claude" / "projects"
+CODEX_SESSIONS_DIR = HOME / ".codex" / "sessions"
+AGY_BRAIN_DIR = Path(
+    os.environ.get("ANTIGRAVITY_APP_DATA_DIR") or (HOME / ".gemini" / "antigravity-cli")
+) / "brain"
+
+DEFAULT_OUT_DIR = Path(tempfile.gettempdir()) / "agent-view"
+
+USER_REQUEST_RE = re.compile(r"<USER_REQUEST>\s*(.*?)\s*</USER_REQUEST>", re.DOTALL)
+MERMAID_FENCE_RE = re.compile(r"```[ \t]*mermaid\b", re.IGNORECASE)
+ANSI_ESCAPE_RE = re.compile(r"\x1b(?:\][^\x07\x1b]*(?:\x07|\x1b\\)|\[[0-?]*[ -/]*[@-~]|[@-Z\\-_])")
+CLAUDE_SKIP_TAGS = (
+    "<local-command-",
+    "<command-name>",
+    "<command-message>",
+    "<command-args>",
+    "<system-reminder>",
+)
+
+
+@dataclass
+class Message:
+    role: str  # "user" | "assistant"
+    content: str
+    created_at: str = ""
+    model: str = ""
+    is_intermediate: bool = False
+
+
+@dataclass
+class ConversationData:
+    agent: str  # "pi" | "agy" | "claude" | "codex" | "terminal" | "markdown"
+    conv_id: str
+    title: str
+    source_path: str
+    cwd: str = ""
+    messages: list[Message] = field(default_factory=list)
+    is_single_doc: bool = False
+
+
+@dataclass
+class SessionCandidate:
+    agent: str
+    conv_id: str
+    path: Path
+    mtime: float
+    cwd: str = ""
+    title: str = ""
+
+
+def configure_stdio() -> None:
+    if sys.platform != "win32":
+        return
+    for stream in (sys.stdin, sys.stdout, sys.stderr):
+        reconfigure = getattr(stream, "reconfigure", None)
+        if callable(reconfigure):
+            try:
+                reconfigure(encoding="utf-8", errors="replace")
+            except Exception:
+                pass
+
+
+def normalize_path_str(p: str | None) -> str:
+    if not p:
+        return ""
+    s = p.strip().replace("\\", "/")
+    while len(s) > 1 and s.endswith("/"):
+        s = s[:-1]
+    # Convert Git Bash /c/Users/... to c:/Users/...
+    m = re.match(r"^/([a-zA-Z])(/.*)?$", s)
+    if m and sys.platform == "win32":
+        s = f"{m.group(1).lower()}:{m.group(2) or ''}"
+    if sys.platform == "win32":
+        s = s.lower()
+    return s
+
+
+def normalize_agent_name(name: str | None) -> str:
+    if not name:
+        return "auto"
+    low = name.strip().lower()
+    if low in ("auto", "all", "*"):
+        return "auto"
+    if low in ("pi", "pi-coding-agent"):
+        return "pi"
+    if low in ("agy", "antigravity", "antigravity-cli"):
+        return "agy"
+    if low in ("claude", "claude-code", "claude_code"):
+        return "claude"
+    if low in ("codex", "codex-cli"):
+        return "codex"
+    return low
+
+
+def format_timestamp(value: Any) -> str:
+    if not value:
+        return ""
+    if isinstance(value, (int, float)):
+        ts = float(value)
+        if ts > 1e12:
+            ts /= 1000.0
+        try:
+            return datetime.fromtimestamp(ts).strftime("%Y-%m-%d %H:%M:%S")
+        except Exception:
+            return ""
+    s = str(value).strip()
+    if not s:
+        return ""
+    try:
+        dt = datetime.fromisoformat(s.replace("Z", "+00:00"))
+        return dt.astimezone().strftime("%Y-%m-%d %H:%M:%S")
+    except Exception:
+        return s
+
+
+def clean_user_content(raw: str) -> str:
+    m = USER_REQUEST_RE.search(raw)
+    if m:
+        return m.group(1).strip()
+    return raw.strip()
+
+
+def first_meaningful_line(text: str, limit: int = 72) -> str:
+    for line in text.splitlines():
+        s = line.strip()
+        if not s:
+            continue
+        if s.startswith("#"):
+            s = s.lstrip("#").strip()
+        if s:
+            return s[:limit] + ("…" if len(s) > limit else "")
+    return ""
+
+
+def strip_ansi(text: str) -> str:
+    return ANSI_ESCAPE_RE.sub("", text)
+
+
+def extract_text_blocks(content: Any) -> tuple[str, bool]:
+    """Return (joined_text, has_tool_call) for list/str message content."""
+    if isinstance(content, str):
+        return content.strip(), False
+    if not isinstance(content, list):
+        return "", False
+    parts: list[str] = []
+    has_tool = False
+    for item in content:
+        if isinstance(item, str):
+            if item.strip():
+                parts.append(item.strip())
+            continue
+        if not isinstance(item, dict):
+            continue
+        itype = item.get("type", "")
+        if itype in ("text", "output_text", "input_text"):
+            txt = item.get("text")
+            if isinstance(txt, str) and txt.strip():
+                parts.append(txt.strip())
+        elif itype in ("toolCall", "tool_use", "function_call", "custom_tool_call"):
+            has_tool = True
+    return "\n\n".join(parts).strip(), has_tool
+
+
+# ---------------------------------------------------------------------------
+# Parsers per agent
+# ---------------------------------------------------------------------------
+
+def parse_pi_session(path: Path) -> ConversationData:
+    conv_id = path.stem
+    cwd = ""
+    current_model = ""
+    messages: list[Message] = []
+
+    with path.open("r", encoding="utf-8", errors="replace") as fp:
+        for line in fp:
+            line = line.strip()
+            if not line:
+                continue
+            try:
+                d = json.loads(line)
+            except json.JSONDecodeError:
+                continue
+
+            dtype = d.get("type", "")
+            if dtype == "session":
+                if d.get("id"):
+                    conv_id = str(d["id"])
+                if d.get("cwd"):
+                    cwd = str(d["cwd"])
+            elif dtype == "model_change":
+                if d.get("modelId"):
+                    current_model = str(d["modelId"])
+            elif dtype == "message":
+                m = d.get("message")
+                if not isinstance(m, dict):
+                    continue
+                role = m.get("role", "")
+                ts = format_timestamp(d.get("timestamp") or m.get("timestamp"))
+                if role == "user":
+                    text, _ = extract_text_blocks(m.get("content"))
+                    if text:
+                        messages.append(Message(role="user", content=text, created_at=ts))
+                elif role == "assistant":
+                    text, has_tool = extract_text_blocks(m.get("content"))
+                    if not text:
+                        continue
+                    stop_reason = str(m.get("stopReason", "")).lower()
+                    is_inter = has_tool or stop_reason in ("tooluse", "tool_use")
+                    model = str(m.get("model") or current_model or "")
+                    messages.append(
+                        Message(
+                            role="assistant",
+                            content=text,
+                            created_at=ts,
+                            model=model,
+                            is_intermediate=is_inter,
+                        )
+                    )
+
+    title = ""
+    for msg in messages:
+        if msg.role == "user":
+            title = first_meaningful_line(msg.content)
+            if title:
+                break
+    if not title:
+        title = f"pi {conv_id[:8]}"
+
+    return ConversationData(
+        agent="pi",
+        conv_id=conv_id,
+        title=title,
+        source_path=str(path),
+        cwd=cwd,
+        messages=messages,
+    )
+
+
+def parse_agy_session(path: Path, conv_id: str = "", title: str = "") -> ConversationData:
+    if not conv_id:
+        # .../<conv_id>/.system_generated/logs/transcript_full.jsonl
+        try:
+            conv_id = path.resolve().parent.parent.parent.name
+        except Exception:
+            conv_id = path.stem
+
+    messages: list[Message] = []
+    cwd = ""
+    cwd_re = re.compile(r"(?:cwd|working directory|workspace)[:\s]+([^\r\n]+)", re.IGNORECASE)
+
+    with path.open("r", encoding="utf-8", errors="replace") as fp:
+        for line in fp:
+            line = line.strip()
+            if not line:
+                continue
+            try:
+                d = json.loads(line)
+            except json.JSONDecodeError:
+                continue
+
+            step_type = d.get("type", "")
+            content = d.get("content")
+            if not isinstance(content, str) or not content.strip():
+                continue
+
+            if not cwd and step_type in ("SYSTEM_MESSAGE", "USER_INPUT"):
+                m = cwd_re.search(content)
+                if m:
+                    cand = m.group(1).strip().strip("`'\"")
+                    if len(cand) < 260 and ("/" in cand or "\\" in cand):
+                        cwd = cand
+
+            if step_type == "USER_INPUT":
+                cleaned = clean_user_content(content)
+                if cleaned:
+                    messages.append(
+                        Message(
+                            role="user",
+                            content=cleaned,
+                            created_at=format_timestamp(d.get("created_at", "")),
+                        )
+                    )
+            elif step_type == "PLANNER_RESPONSE":
+                has_tools = bool(d.get("tool_calls"))
+                messages.append(
+                    Message(
+                        role="assistant",
+                        content=content.strip(),
+                        created_at=format_timestamp(d.get("created_at", "")),
+                        model=str(d.get("model", "")),
+                        is_intermediate=has_tools,
+                    )
+                )
+
+    if not title:
+        for msg in messages:
+            if msg.role == "user":
+                title = first_meaningful_line(msg.content)
+                if title:
+                    break
+    if not title:
+        title = f"agy {conv_id[:8]}"
+
+    return ConversationData(
+        agent="agy",
+        conv_id=conv_id,
+        title=title,
+        source_path=str(path),
+        cwd=cwd,
+        messages=messages,
+    )
+
+
+def parse_claude_session(path: Path) -> ConversationData:
+    conv_id = path.stem
+    cwd = ""
+    ai_title = ""
+    raw_items: list[tuple[str, str | None, dict[str, Any]]] = []
+    # Keep insertion order while merging assistant rows sharing message.id
+    merged_assistant: dict[str, dict[str, Any]] = {}
+    ordered_keys: list[tuple[str, Any]] = []
+
+    with path.open("r", encoding="utf-8", errors="replace") as fp:
+        for line in fp:
+            line = line.strip()
+            if not line:
+                continue
+            try:
+                d = json.loads(line)
+            except json.JSONDecodeError:
+                continue
+
+            if not cwd and isinstance(d.get("cwd"), str) and d["cwd"].strip():
+                cwd = d["cwd"].strip()
+            if d.get("sessionId") and conv_id == path.stem:
+                conv_id = str(d["sessionId"])
+
+            dtype = d.get("type", "")
+            if dtype == "ai-title" and isinstance(d.get("aiTitle"), str) and d["aiTitle"].strip():
+                ai_title = d["aiTitle"].strip()
+                continue
+
+            if dtype == "user" and not d.get("isMeta"):
+                m = d.get("message")
+                if not isinstance(m, dict):
+                    continue
+                content = m.get("content")
+                text, _ = extract_text_blocks(content)
+                if not text:
+                    continue
+                if any(text.startswith(tag) for tag in CLAUDE_SKIP_TAGS):
+                    continue
+                ordered_keys.append(
+                    (
+                        "user",
+                        Message(
+                            role="user",
+                            content=text,
+                            created_at=format_timestamp(d.get("timestamp", "")),
+                        ),
+                    )
+                )
+            elif dtype == "assistant":
+                m = d.get("message")
+                if not isinstance(m, dict):
+                    continue
+                mid = str(m.get("id") or f"row-{len(ordered_keys)}")
+                text, has_tool = extract_text_blocks(m.get("content"))
+                stop = str(m.get("stop_reason") or "").lower()
+                is_inter = has_tool or stop == "tool_use"
+                ts = format_timestamp(d.get("timestamp", ""))
+                model = str(m.get("model") or "")
+
+                if mid not in merged_assistant:
+                    entry = {
+                        "parts": [text] if text else [],
+                        "created_at": ts,
+                        "model": model,
+                        "is_intermediate": is_inter,
+                    }
+                    merged_assistant[mid] = entry
+                    ordered_keys.append(("assistant", mid))
+                else:
+                    entry = merged_assistant[mid]
+                    if text and (not entry["parts"] or entry["parts"][-1] != text):
+                        entry["parts"].append(text)
+                    if is_inter:
+                        entry["is_intermediate"] = True
+                    if model and not entry["model"]:
+                        entry["model"] = model
+                    if ts:
+                        entry["created_at"] = ts
+
+    messages: list[Message] = []
+    for kind, val in ordered_keys:
+        if kind == "user":
+            messages.append(val)
+        else:
+            entry = merged_assistant[val]
+            body = "\n\n".join(p for p in entry["parts"] if p).strip()
+            if body:
+                messages.append(
+                    Message(
+                        role="assistant",
+                        content=body,
+                        created_at=entry["created_at"],
+                        model=entry["model"],
+                        is_intermediate=entry["is_intermediate"],
+                    )
+                )
+
+    title = ai_title
+    if not title:
+        for msg in messages:
+            if msg.role == "user":
+                title = first_meaningful_line(msg.content)
+                if title:
+                    break
+    if not title:
+        title = f"claude {conv_id[:8]}"
+
+    return ConversationData(
+        agent="claude",
+        conv_id=conv_id,
+        title=title,
+        source_path=str(path),
+        cwd=cwd,
+        messages=messages,
+    )
+
+
+def parse_codex_session(path: Path) -> ConversationData:
+    conv_id = path.stem
+    cwd = ""
+    current_model = ""
+    event_messages: list[Message] = []
+    fallback_messages: list[Message] = []
+
+    with path.open("r", encoding="utf-8", errors="replace") as fp:
+        for line in fp:
+            line = line.strip()
+            if not line:
+                continue
+            try:
+                d = json.loads(line)
+            except json.JSONDecodeError:
+                continue
+
+            dtype = d.get("type", "")
+            payload = d.get("payload")
+            if not isinstance(payload, dict):
+                continue
+            ts = format_timestamp(d.get("timestamp", ""))
+
+            if dtype == "session_meta":
+                if payload.get("id"):
+                    conv_id = str(payload["id"])
+                if payload.get("cwd"):
+                    cwd = str(payload["cwd"])
+            elif dtype == "turn_context":
+                if payload.get("cwd") and not cwd:
+                    cwd = str(payload["cwd"])
+                if payload.get("model"):
+                    current_model = str(payload["model"])
+            elif dtype == "event_msg":
+                ptype = payload.get("type", "")
+                if ptype == "user_message":
+                    txt = str(payload.get("message") or "").strip()
+                    if txt:
+                        event_messages.append(Message(role="user", content=txt, created_at=ts))
+                elif ptype == "agent_message":
+                    txt = str(payload.get("message") or "").strip()
+                    if txt:
+                        event_messages.append(
+                            Message(
+                                role="assistant",
+                                content=txt,
+                                created_at=ts,
+                                model=current_model,
+                                is_intermediate=False,
+                            )
+                        )
+            elif dtype == "response_item" and payload.get("type") == "message":
+                role = payload.get("role", "")
+                if role == "assistant":
+                    txt, _ = extract_text_blocks(payload.get("content"))
+                    if txt:
+                        fallback_messages.append(
+                            Message(
+                                role="assistant",
+                                content=txt,
+                                created_at=ts,
+                                model=current_model,
+                                is_intermediate=False,
+                            )
+                        )
+
+    messages = event_messages if any(m.role == "assistant" for m in event_messages) else fallback_messages
+    title = ""
+    for msg in messages:
+        if msg.role == "user":
+            title = first_meaningful_line(msg.content)
+            if title:
+                break
+    if not title:
+        title = f"codex {conv_id[:8]}"
+
+    return ConversationData(
+        agent="codex",
+        conv_id=conv_id,
+        title=title,
+        source_path=str(path),
+        cwd=cwd,
+        messages=messages,
+    )
+
+
+def detect_jsonl_agent(path: Path) -> str:
+    pstr = str(path).replace("\\", "/").lower()
+    if "/.pi/agent/sessions/" in pstr:
+        return "pi"
+    if "/.claude/projects/" in pstr:
+        return "claude"
+    if "/.codex/sessions/" in pstr:
+        return "codex"
+    if "/antigravity" in pstr and "transcript" in path.name.lower():
+        return "agy"
+    try:
+        with path.open("r", encoding="utf-8", errors="replace") as fp:
+            for _ in range(10):
+                line = fp.readline()
+                if not line:
+                    break
+                line = line.strip()
+                if not line:
+                    continue
+                d = json.loads(line)
+                t = d.get("type", "")
+                if t == "session" and "cwd" in d:
+                    return "pi"
+                if t in ("USER_INPUT", "PLANNER_RESPONSE", "SYSTEM_MESSAGE"):
+                    return "agy"
+                if t == "session_meta" and isinstance(d.get("payload"), dict):
+                    return "codex"
+                if "sessionId" in d or t in ("file-history-snapshot", "assistant", "user"):
+                    return "claude"
+    except Exception:
+        pass
+    return "pi"
+
+
+def parse_session_file(path: Path, agent_hint: str = "auto") -> ConversationData:
+    agent = normalize_agent_name(agent_hint)
+    if agent == "auto":
+        agent = detect_jsonl_agent(path)
+    if agent == "pi":
+        return parse_pi_session(path)
+    if agent == "agy":
+        return parse_agy_session(path)
+    if agent == "claude":
+        return parse_claude_session(path)
+    if agent == "codex":
+        return parse_codex_session(path)
+    return parse_pi_session(path)
+
+
+# ---------------------------------------------------------------------------
+# Fast metadata scanning & session discovery
+# ---------------------------------------------------------------------------
+
+def quick_peek_pi(path: Path) -> tuple[str, str, str]:
+    conv_id = path.stem
+    cwd = ""
+    title = ""
+    try:
+        with path.open("r", encoding="utf-8", errors="replace") as fp:
+            for i, line in enumerate(fp):
+                if i > 60:
+                    break
+                line = line.strip()
+                if not line:
+                    continue
+                try:
+                    d = json.loads(line)
+                except json.JSONDecodeError:
+                    continue
+                t = d.get("type", "")
+                if t == "session":
+                    conv_id = str(d.get("id") or conv_id)
+                    cwd = str(d.get("cwd") or "")
+                elif t == "message" and not title:
+                    m = d.get("message")
+                    if isinstance(m, dict) and m.get("role") == "user":
+                        txt, _ = extract_text_blocks(m.get("content"))
+                        title = first_meaningful_line(txt)
+                        if cwd and title:
+                            break
+    except OSError:
+        pass
+    return conv_id, cwd, title
+
+
+def quick_peek_claude(path: Path) -> tuple[str, str, str]:
+    conv_id = path.stem
+    cwd = ""
+    title = ""
+    try:
+        with path.open("r", encoding="utf-8", errors="replace") as fp:
+            for i, line in enumerate(fp):
+                if i > 120:
+                    break
+                line = line.strip()
+                if not line:
+                    continue
+                try:
+                    d = json.loads(line)
+                except json.JSONDecodeError:
+                    continue
+                if not cwd and isinstance(d.get("cwd"), str) and d["cwd"].strip():
+                    cwd = d["cwd"].strip()
+                if d.get("sessionId"):
+                    conv_id = str(d["sessionId"])
+                t = d.get("type", "")
+                if t == "ai-title" and isinstance(d.get("aiTitle"), str) and d["aiTitle"].strip():
+                    title = d["aiTitle"].strip()
+                elif t == "user" and not d.get("isMeta") and not title:
+                    m = d.get("message")
+                    if isinstance(m, dict):
+                        txt, _ = extract_text_blocks(m.get("content"))
+                        if txt and not any(txt.startswith(tag) for tag in CLAUDE_SKIP_TAGS):
+                            title = first_meaningful_line(txt)
+                if cwd and title:
+                    break
+    except OSError:
+        pass
+    return conv_id, cwd, title
+
+
+def quick_peek_codex(path: Path) -> tuple[str, str, str]:
+    conv_id = path.stem
+    cwd = ""
+    title = ""
+    try:
+        with path.open("r", encoding="utf-8", errors="replace") as fp:
+            for i, line in enumerate(fp):
+                if i > 60:
+                    break
+                line = line.strip()
+                if not line:
+                    continue
+                try:
+                    d = json.loads(line)
+                except json.JSONDecodeError:
+                    continue
+                t = d.get("type", "")
+                p = d.get("payload")
+                if not isinstance(p, dict):
+                    continue
+                if t == "session_meta":
+                    conv_id = str(p.get("id") or conv_id)
+                    cwd = str(p.get("cwd") or "")
+                elif t == "event_msg" and p.get("type") == "user_message" and not title:
+                    title = first_meaningful_line(str(p.get("message") or ""))
+                if cwd and title:
+                    break
+    except OSError:
+        pass
+    return conv_id, cwd, title
+
+
+def quick_peek_agy(path: Path, conv_id: str) -> tuple[str, str, str]:
+    cwd = ""
+    title = ""
+    try:
+        with path.open("r", encoding="utf-8", errors="replace") as fp:
+            for i, line in enumerate(fp):
+                if i > 40:
+                    break
+                line = line.strip()
+                if not line:
+                    continue
+                try:
+                    d = json.loads(line)
+                except json.JSONDecodeError:
+                    continue
+                if d.get("type") == "USER_INPUT" and isinstance(d.get("content"), str):
+                    txt = clean_user_content(d["content"])
+                    title = first_meaningful_line(txt)
+                    if title:
+                        break
+    except OSError:
+        pass
+    return conv_id, cwd, title
+
+
+def collect_session_candidates(agent_filter: str = "auto", per_agent_limit: int = 40) -> list[SessionCandidate]:
+    agent = normalize_agent_name(agent_filter)
+    agents_to_scan = ["pi", "agy", "claude", "codex"] if agent == "auto" else [agent]
+    results: list[SessionCandidate] = []
+
+    if "pi" in agents_to_scan and PI_SESSIONS_DIR.is_dir():
+        files: list[tuple[float, Path]] = []
+        for p in PI_SESSIONS_DIR.glob("*/*.jsonl"):
+            try:
+                files.append((p.stat().st_mtime, p))
+            except OSError:
+                continue
+        files.sort(key=lambda x: x[0], reverse=True)
+        for mtime, p in files[:per_agent_limit]:
+            cid, cwd, title = quick_peek_pi(p)
+            results.append(SessionCandidate("pi", cid, p, mtime, cwd, title))
+
+    if "agy" in agents_to_scan and AGY_BRAIN_DIR.is_dir():
+        files = []
+        for entry in AGY_BRAIN_DIR.iterdir():
+            if not entry.is_dir():
+                continue
+            logs_dir = entry / ".system_generated" / "logs"
+            tp = None
+            for name in ("transcript_full.jsonl", "transcript.jsonl"):
+                cand = logs_dir / name
+                if cand.is_file():
+                    tp = cand
+                    break
+            if tp is None:
+                continue
+            try:
+                files.append((tp.stat().st_mtime, tp, entry.name))  # type: ignore[arg-type]
+            except OSError:
+                continue
+        files.sort(key=lambda x: x[0], reverse=True)
+        for item in files[:per_agent_limit]:
+            mtime, tp, cid = item  # type: ignore[misc]
+            cid, cwd, title = quick_peek_agy(tp, cid)
+            results.append(SessionCandidate("agy", cid, tp, mtime, cwd, title))
+
+    if "claude" in agents_to_scan and CLAUDE_PROJECTS_DIR.is_dir():
+        files = []
+        for p in CLAUDE_PROJECTS_DIR.glob("*/*.jsonl"):
+            try:
+                files.append((p.stat().st_mtime, p))
+            except OSError:
+                continue
+        files.sort(key=lambda x: x[0], reverse=True)
+        for mtime, p in files[:per_agent_limit]:
+            cid, cwd, title = quick_peek_claude(p)
+            results.append(SessionCandidate("claude", cid, p, mtime, cwd, title))
+
+    if "codex" in agents_to_scan and CODEX_SESSIONS_DIR.is_dir():
+        files = []
+        for p in CODEX_SESSIONS_DIR.rglob("*.jsonl"):
+            try:
+                files.append((p.stat().st_mtime, p))
+            except OSError:
+                continue
+        files.sort(key=lambda x: x[0], reverse=True)
+        for mtime, p in files[:per_agent_limit]:
+            cid, cwd, title = quick_peek_codex(p)
+            results.append(SessionCandidate("codex", cid, p, mtime, cwd, title))
+
+    results.sort(key=lambda c: c.mtime, reverse=True)
+    return results
+
+
+def read_hc_terminal(address: str, lines: int = 80) -> str:
+    hc_bin = shutil.which("hc")
+    if not hc_bin:
+        return ""
+    try:
+        res = subprocess.run(
+            [hc_bin, "read", address, "--lines", str(lines)],
+            capture_output=True,
+            text=True,
+            encoding="utf-8",
+            errors="replace",
+            timeout=5,
+            check=False,
+        )
+        if res.returncode == 0:
+            return strip_ansi(res.stdout)
+    except Exception:
+        pass
+    return ""
+
+
+def score_terminal_overlap(screen_text: str, conv: ConversationData) -> int:
+    """Measure how well a session's recent messages match the live terminal screen."""
+    if not screen_text.strip() or not conv.messages:
+        return 0
+    norm_screen = re.sub(r"\s+", " ", screen_text).lower()
+    score = 0
+    recent = conv.messages[-6:]
+    for msg in recent:
+        # Extract distinctive non-trivial lines
+        checked = 0
+        for line in msg.content.splitlines():
+            s = re.sub(r"[`*_#>|~\-]+", " ", line).strip()
+            s = re.sub(r"\s+", " ", s).lower()
+            if len(s) < 10:
+                continue
+            snippet = s[:48]
+            if snippet in norm_screen:
+                score += 10
+            elif len(s) >= 18 and s[:18] in norm_screen:
+                score += 4
+            checked += 1
+            if checked >= 8:
+                break
+    return score
+
+
+def choose_best_session(
+    agent_filter: str,
+    cwd: str | None,
+    terminal_addr: str | None,
+) -> ConversationData | None:
+    agent = normalize_agent_name(agent_filter)
+    candidates = collect_session_candidates(agent_filter=agent, per_agent_limit=30)
+    if not candidates:
+        return None
+
+    target_cwd = normalize_path_str(cwd)
+
+    # Filter/prioritize by cwd when available
+    if target_cwd:
+        exact = [c for c in candidates if normalize_path_str(c.cwd) == target_cwd]
+        if exact:
+            pool = exact
+        else:
+            related = [
+                c
+                for c in candidates
+                if c.cwd
+                and (
+                    normalize_path_str(c.cwd).startswith(target_cwd + "/")
+                    or target_cwd.startswith(normalize_path_str(c.cwd) + "/")
+                )
+            ]
+            pool = related if related else candidates
+    else:
+        pool = candidates
+
+    # If terminal address is provided and multiple recent candidates exist, match screen content
+    screen_text = read_hc_terminal(terminal_addr, lines=80) if terminal_addr else ""
+    parsed_pool: list[tuple[int, float, ConversationData]] = []
+
+    check_limit = 8 if screen_text else 5
+    for cand in pool[:check_limit]:
+        conv = parse_session_file(cand.path, agent_hint=cand.agent)
+        if not any(m.role == "assistant" for m in conv.messages):
+            continue
+        overlap = score_terminal_overlap(screen_text, conv) if screen_text else 0
+        parsed_pool.append((overlap, cand.mtime, conv))
+        if not screen_text:
+            return conv
+
+    if not parsed_pool:
+        return None
+
+    parsed_pool.sort(key=lambda item: (item[0], item[1]), reverse=True)
+    return parsed_pool[0][2]
+
+
+def build_terminal_fallback(address: str, cwd: str = "") -> ConversationData:
+    text = read_hc_terminal(address, lines=500).strip()
+    if not text:
+        sys.exit(f"agent-view: could not read terminal output from {address}")
+    return ConversationData(
+        agent="terminal",
+        conv_id=f"term-{address}",
+        title=f"Terminal {address}",
+        source_path=f"hc://{address}",
+        cwd=cwd,
+        messages=[Message(role="assistant", content=text)],
+        is_single_doc=True,
+    )
+
+
+def list_sessions_json(agent_filter: str = "auto", cwd: str | None = None, limit: int = 25) -> list[dict[str, Any]]:
+    candidates = collect_session_candidates(agent_filter=agent_filter, per_agent_limit=30)
+    target_cwd = normalize_path_str(cwd)
+
+    if target_cwd:
+        candidates.sort(
+            key=lambda c: (
+                1 if normalize_path_str(c.cwd) == target_cwd else 0,
+                c.mtime,
+            ),
+            reverse=True,
+        )
+
+    out: list[dict[str, Any]] = []
+    for cand in candidates:
+        if len(out) >= limit:
+            break
+        conv = parse_session_file(cand.path, agent_hint=cand.agent)
+        asst_msgs = [m for m in conv.messages if m.role == "assistant"]
+        if not asst_msgs:
+            continue
+        final_asst = [m for m in asst_msgs if not m.is_intermediate]
+        latest = final_asst[-1] if final_asst else asst_msgs[-1]
+        has_mermaid = any(bool(MERMAID_FENCE_RE.search(m.content)) for m in asst_msgs)
+        latest_has_mermaid = bool(MERMAID_FENCE_RE.search(latest.content))
+        preview = first_meaningful_line(latest.content, limit=110)
+
+        out.append(
+            {
+                "agent": conv.agent,
+                "id": conv.conv_id,
+                "path": str(cand.path),
+                "cwd": conv.cwd,
+                "title": conv.title,
+                "modified": datetime.fromtimestamp(cand.mtime).strftime("%Y-%m-%d %H:%M"),
+                "mtime": cand.mtime,
+                "messageCount": len(conv.messages),
+                "assistantCount": len(asst_msgs),
+                "latestChars": len(latest.content),
+                "hasMermaid": has_mermaid,
+                "latestHasMermaid": latest_has_mermaid,
+                "model": latest.model,
+                "preview": preview,
+                "cwdMatch": bool(target_cwd and normalize_path_str(conv.cwd) == target_cwd),
+            }
+        )
+    return out
+
+
+def resolve_target(args: argparse.Namespace) -> ConversationData:
+    if args.screen_only:
+        if not args.terminal:
+            sys.exit("agent-view: --screen-only requires --terminal <address>")
+        return build_terminal_fallback(args.terminal, cwd=args.cwd or "")
+
+    # 1. Stdin
+    if args.target == "-":
+        text = sys.stdin.read()
+        if not text.strip():
+            sys.exit("agent-view: stdin is empty")
+        return ConversationData(
+            agent="markdown",
+            conv_id="stdin",
+            title="stdin",
+            source_path="<stdin>",
+            messages=[Message(role="assistant", content=text.strip())],
+            is_single_doc=True,
+        )
+
+    # 2. Explicit target (file path or session ID prefix)
+    if args.target:
+        target_path = Path(args.target).expanduser()
+        if target_path.is_file():
+            if target_path.suffix.lower() == ".jsonl":
+                return parse_session_file(target_path, agent_hint=args.agent)
+            text = target_path.read_text(encoding="utf-8", errors="replace")
+            return ConversationData(
+                agent="markdown",
+                conv_id=target_path.stem,
+                title=target_path.name,
+                source_path=str(target_path.resolve()),
+                cwd=str(target_path.resolve().parent),
+                messages=[Message(role="assistant", content=text.strip())],
+                is_single_doc=True,
+            )
+
+        # Match session ID prefix across agents
+        cands = collect_session_candidates(agent_filter=args.agent, per_agent_limit=60)
+        matches = [c for c in cands if c.conv_id.startswith(args.target) or c.path.stem.startswith(args.target)]
+        if len(matches) == 1:
+            return parse_session_file(matches[0].path, agent_hint=matches[0].agent)
+        if len(matches) > 1:
+            ids = ", ".join(f"{m.agent}:{m.conv_id[:10]}" for m in matches[:5])
+            sys.exit(f"agent-view: ambiguous session prefix '{args.target}': {ids}")
+        sys.exit(f"agent-view: file or session not found: {args.target}")
+
+    # 3. Auto-resolve from agent / cwd / terminal
+    conv = choose_best_session(args.agent, args.cwd, args.terminal)
+    if conv is not None:
+        return conv
+
+    # 4. Fallback to terminal screen if terminal was given
+    if args.terminal:
+        return build_terminal_fallback(args.terminal, cwd=args.cwd or "")
+
+    sys.exit("agent-view: no matching agent session with responses found")
+
+
+def select_target_response_index(
+    messages: list[Message], nth: int, include_intermediate: bool
+) -> int:
+    if include_intermediate:
+        candidates = [i for i, m in enumerate(messages) if m.role == "assistant"]
+    else:
+        candidates = [
+            i for i, m in enumerate(messages) if m.role == "assistant" and not m.is_intermediate
+        ]
+        if not candidates:
+            candidates = [i for i, m in enumerate(messages) if m.role == "assistant"]
+
+    if not candidates:
+        return -1
+
+    idx = max(0, len(candidates) - max(1, nth))
+    return candidates[idx]
+
+
+def build_html(
+    conv: ConversationData,
+    selected_idx: int,
+    initial_mode: str,
+) -> str:
+    payload = {
+        "agent": conv.agent,
+        "convId": conv.conv_id,
+        "title": conv.title,
+        "sourcePath": conv.source_path,
+        "cwd": conv.cwd,
+        "isSingleDoc": conv.is_single_doc,
+        "initialMode": "single" if conv.is_single_doc else initial_mode,
+        "selectedIndex": selected_idx,
+        "messages": [
+            {
+                "role": m.role,
+                "content": m.content,
+                "createdAt": m.created_at,
+                "model": m.model,
+                "isIntermediate": m.is_intermediate,
+            }
+            for m in conv.messages
+        ],
+    }
+    json_blob = json.dumps(payload, ensure_ascii=False).replace("</", "<\\/")
+    safe_title = html.escape(conv.title)
+
+    return HTML_TEMPLATE.replace("__PAGE_TITLE__", safe_title).replace(
+        "__PAYLOAD_JSON__", json_blob
+    )
+
+
+def open_in_browser(path: Path) -> None:
+    if sys.platform == "win32":
+        try:
+            os.startfile(str(path.resolve()))  # type: ignore[attr-defined]
+        except OSError as exc:
+            print(
+                f"agent-view: failed to open in browser: {exc}\nHTML saved at: {path}",
+                file=sys.stderr,
+            )
+            sys.exit(1)
+        return
+
+    opener = shutil.which("open") if sys.platform == "darwin" else shutil.which("xdg-open")
+    if not opener:
+        print(f"agent-view: browser opener not found; HTML saved at:\n{path}", file=sys.stderr)
+        return
+
+    try:
+        proc = subprocess.Popen(
+            [opener, str(path)],
+            stdout=subprocess.DEVNULL,
+            stderr=subprocess.PIPE,
+            text=True,
+            encoding="utf-8",
+            errors="replace",
+            start_new_session=True,
+        )
+    except OSError as exc:
+        print(
+            f"agent-view: failed to launch '{opener}': {exc}\nHTML saved at: {path}",
+            file=sys.stderr,
+        )
+        sys.exit(1)
+
+    try:
+        _, err = proc.communicate(timeout=2.0)
+        if proc.returncode != 0:
+            detail = (err or "").strip()
+            msg = f"agent-view: '{opener}' exited with {proc.returncode}"
+            if detail:
+                msg += f": {detail}"
+            print(f"{msg}\nHTML saved at: {path}", file=sys.stderr)
+            sys.exit(proc.returncode)
+    except subprocess.TimeoutExpired:
+        pass
+
+
+def main() -> None:
+    configure_stdio()
+    parser = argparse.ArgumentParser(
+        prog="agent-view",
+        description="Render AI agent Markdown & Mermaid responses as HTML and open in browser.",
+    )
+    parser.add_argument(
+        "target",
+        nargs="?",
+        help="Session .jsonl path, session ID prefix, Markdown file, or '-' for stdin",
+    )
+    parser.add_argument(
+        "--agent",
+        default="auto",
+        help="Agent type filter: auto | pi | agy | claude | codex",
+    )
+    parser.add_argument(
+        "--cwd",
+        help="Working directory to match agent sessions",
+    )
+    parser.add_argument(
+        "--terminal",
+        help="Herdr terminal address (e.g. t6) for disambiguation and screen fallback",
+    )
+    parser.add_argument(
+        "--screen-only",
+        action="store_true",
+        help="Render terminal screen via `hc read` instead of searching session logs",
+    )
+    parser.add_argument(
+        "-a",
+        "--all",
+        action="store_true",
+        help="Show full conversation instead of latest response only",
+    )
+    parser.add_argument(
+        "-n",
+        "--nth",
+        type=int,
+        default=1,
+        help="Select Nth assistant response from the end (1=latest, 2=previous, ...)",
+    )
+    parser.add_argument(
+        "-l",
+        "--list",
+        action="store_true",
+        help="List recent sessions across agents",
+    )
+    parser.add_argument(
+        "--list-json",
+        action="store_true",
+        help="List recent sessions as JSON (for Herdr mod integration)",
+    )
+    parser.add_argument(
+        "--limit",
+        type=int,
+        default=25,
+        help="Maximum sessions to return for --list / --list-json",
+    )
+    parser.add_argument(
+        "-o",
+        "--out",
+        type=Path,
+        help=f"Output HTML path (default: {DEFAULT_OUT_DIR / '<agent>-<id>.html'})",
+    )
+    parser.add_argument(
+        "--no-open",
+        action="store_true",
+        help="Generate HTML without opening browser",
+    )
+    parser.add_argument(
+        "--include-intermediate",
+        action="store_true",
+        help="Include intermediate tool-call responses when choosing latest",
+    )
+    parser.add_argument(
+        "--raw",
+        action="store_true",
+        help="Print extracted Markdown to stdout",
+    )
+    parser.add_argument(
+        "--json-result",
+        action="store_true",
+        help="Print JSON metadata about the generated preview to stdout",
+    )
+
+    args = parser.parse_args()
+
+    if args.list_json:
+        items = list_sessions_json(agent_filter=args.agent, cwd=args.cwd, limit=args.limit)
+        print(json.dumps(items, ensure_ascii=False))
+        return
+
+    if args.list:
+        items = list_sessions_json(agent_filter=args.agent, cwd=args.cwd, limit=args.limit)
+        if not items:
+            print("No sessions found.")
+            return
+        print(f"{'AGENT':<8} {'ID':<10} {'MODIFIED':<17} {'MMD':<4} {'TITLE'}")
+        for it in items:
+            mmd = "yes" if it["hasMermaid"] else "-"
+            print(f"{it['agent']:<8} {it['id'][:8]:<10} {it['modified']:<17} {mmd:<4} {it['title']}")
+        return
+
+    conv = resolve_target(args)
+    if not conv.messages:
+        sys.exit("agent-view: selected session has no text messages")
+
+    selected_idx = select_target_response_index(
+        conv.messages, nth=args.nth, include_intermediate=args.include_intermediate
+    )
+    if selected_idx < 0:
+        selected_idx = len(conv.messages) - 1
+
+    if args.raw:
+        if args.all and not conv.is_single_doc:
+            parts = []
+            for m in conv.messages:
+                label = "User" if m.role == "user" else "Assistant"
+                parts.append(f"## {label}\n\n{m.content}")
+            print("\n\n---\n\n".join(parts))
+        else:
+            print(conv.messages[selected_idx].content)
+        return
+
+    initial_mode = "all" if args.all else "single"
+    html_text = build_html(conv, selected_idx=selected_idx, initial_mode=initial_mode)
+
+    if args.out:
+        out_path = args.out.expanduser().resolve()
+        out_path.parent.mkdir(parents=True, exist_ok=True)
+    else:
+        DEFAULT_OUT_DIR.mkdir(parents=True, exist_ok=True)
+        safe_agent = re.sub(r"[^A-Za-z0-9._-]+", "_", conv.agent)[:16] or "agent"
+        safe_id = re.sub(r"[^A-Za-z0-9._-]+", "_", conv.conv_id)[:40] or "latest"
+        out_path = DEFAULT_OUT_DIR / f"{safe_agent}-{safe_id}.html"
+
+    out_path.write_text(html_text, encoding="utf-8")
+
+    if not args.no_open:
+        open_in_browser(out_path)
+
+    if args.json_result:
+        selected_msg = conv.messages[selected_idx]
+        result = {
+            "htmlPath": str(out_path),
+            "agent": conv.agent,
+            "convId": conv.conv_id,
+            "title": conv.title,
+            "cwd": conv.cwd,
+            "sourcePath": conv.source_path,
+            "messageCount": len(conv.messages),
+            "selectedChars": len(selected_msg.content),
+            "hasMermaid": bool(MERMAID_FENCE_RE.search(selected_msg.content)),
+        }
+        print(json.dumps(result, ensure_ascii=False))
+    else:
+        print(out_path)
+
+
+HTML_TEMPLATE = r"""<!DOCTYPE html>
+<html lang="ja">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>__PAGE_TITLE__ — Agent Preview</title>
+<link id="hljs-light" rel="stylesheet" href="https://cdn.jsdelivr.net/npm/@highlightjs/cdn-assets@11/styles/github.min.css">
+<link id="hljs-dark" rel="stylesheet" href="https://cdn.jsdelivr.net/npm/@highlightjs/cdn-assets@11/styles/github-dark.min.css" disabled>
+<link rel="stylesheet" href="https://cdn.jsdelivr.net/npm/katex@0.16/dist/katex.min.css">
+<style>
+  :root {
+    --bg: #f6f8fa;
+    --surface: #ffffff;
+    --surface-subtle: #f3f5f8;
+    --border: #d8dee4;
+    --border-subtle: #e8ecf0;
+    --text: #1f2328;
+    --text-muted: #59636e;
+    --accent: #0969da;
+    --accent-soft: rgba(9, 105, 218, 0.10);
+    --code-bg: #f3f5f8;
+    --pre-bg: #f6f8fa;
+    --quote-bg: #f6f8fa;
+    --quote-border: #8c959f;
+    --user-bg: #eef5ff;
+    --user-border: #b6d4fe;
+    --badge-bg: #eaeef2;
+    --danger: #cf222e;
+    --danger-bg: #ffebe9;
+    --shadow: 0 1px 3px rgba(31, 35, 40, 0.06);
+    --content-max: 840px;
+    --sidebar-w: 270px;
+    --header-h: 54px;
+    --font-sans: -apple-system, BlinkMacSystemFont, "Segoe UI", "Hiragino Sans", "Hiragino Kaku Gothic ProN", "Yu Gothic UI", "Noto Sans JP", Meiryo, sans-serif;
+    --font-mono: ui-monospace, SFMono-Regular, "SF Mono", Menlo, Consolas, "Liberation Mono", "Noto Sans Mono CJK JP", monospace;
+  }
+
+  [data-theme="dark"] {
+    --bg: #0d1117;
+    --surface: #141920;
+    --surface-subtle: #1c222b;
+    --border: #30363d;
+    --border-subtle: #21262d;
+    --text: #e6edf3;
+    --text-muted: #8b949e;
+    --accent: #58a6ff;
+    --accent-soft: rgba(88, 166, 255, 0.14);
+    --code-bg: #1c222b;
+    --pre-bg: #0d1117;
+    --quote-bg: #161b22;
+    --quote-border: #484f58;
+    --user-bg: #132238;
+    --user-border: #1f4068;
+    --badge-bg: #21262d;
+    --danger: #f85149;
+    --danger-bg: rgba(248, 81, 73, 0.12);
+    --shadow: 0 1px 4px rgba(0, 0, 0, 0.35);
+  }
+
+  body.wide { --content-max: 1240px; }
+  * { box-sizing: border-box; }
+  html {
+    scroll-behavior: smooth;
+    scroll-padding-top: calc(var(--header-h) + 20px);
+  }
+  body {
+    margin: 0;
+    background: var(--bg);
+    color: var(--text);
+    font-family: var(--font-sans);
+    font-size: 15.5px;
+    line-height: 1.8;
+    -webkit-font-smoothing: antialiased;
+  }
+
+  .topbar {
+    position: sticky;
+    top: 0;
+    z-index: 40;
+    height: var(--header-h);
+    display: flex;
+    align-items: center;
+    justify-content: space-between;
+    gap: 12px;
+    padding: 0 16px;
+    background: var(--surface);
+    border-bottom: 1px solid var(--border);
+    box-shadow: var(--shadow);
+  }
+  .topbar-left {
+    display: flex;
+    align-items: center;
+    gap: 10px;
+    min-width: 0;
+    flex: 1;
+  }
+  .agent-pill {
+    display: inline-flex;
+    align-items: center;
+    font-family: var(--font-mono);
+    font-size: 11px;
+    font-weight: 700;
+    text-transform: uppercase;
+    letter-spacing: 0.04em;
+    padding: 2px 8px;
+    border-radius: 999px;
+    background: var(--accent-soft);
+    color: var(--accent);
+    flex-shrink: 0;
+  }
+  .doc-title {
+    font-size: 14.5px;
+    font-weight: 600;
+    white-space: nowrap;
+    overflow: hidden;
+    text-overflow: ellipsis;
+  }
+  .doc-meta {
+    font-size: 12px;
+    color: var(--text-muted);
+    white-space: nowrap;
+    flex-shrink: 0;
+  }
+  .topbar-actions {
+    display: flex;
+    align-items: center;
+    gap: 6px;
+    flex-shrink: 0;
+  }
+  .seg {
+    display: inline-flex;
+    background: var(--surface-subtle);
+    border: 1px solid var(--border);
+    border-radius: 7px;
+    padding: 2px;
+  }
+  .seg button {
+    border: none;
+    background: transparent;
+    color: var(--text-muted);
+    font: inherit;
+    font-size: 12.5px;
+    font-weight: 500;
+    padding: 4px 10px;
+    border-radius: 5px;
+    cursor: pointer;
+    transition: background 0.15s, color 0.15s;
+  }
+  .seg button.active {
+    background: var(--surface);
+    color: var(--text);
+    box-shadow: 0 1px 2px rgba(0, 0, 0, 0.08);
+  }
+  .btn {
+    display: inline-flex;
+    align-items: center;
+    gap: 5px;
+    border: 1px solid var(--border);
+    background: var(--surface);
+    color: var(--text);
+    font: inherit;
+    font-size: 12.5px;
+    font-weight: 500;
+    padding: 5px 10px;
+    border-radius: 7px;
+    cursor: pointer;
+    white-space: nowrap;
+    transition: background 0.15s, border-color 0.15s;
+  }
+  .btn:hover:not(:disabled) { background: var(--surface-subtle); }
+  .btn:disabled { opacity: 0.45; cursor: default; }
+  .btn.active {
+    border-color: var(--accent);
+    color: var(--accent);
+    background: var(--accent-soft);
+  }
+
+  .layout {
+    display: flex;
+    min-height: calc(100vh - var(--header-h));
+  }
+  .sidebar {
+    position: sticky;
+    top: var(--header-h);
+    height: calc(100vh - var(--header-h));
+    width: var(--sidebar-w);
+    flex-shrink: 0;
+    overflow-y: auto;
+    padding: 18px 14px 28px;
+    background: var(--surface);
+    border-right: 1px solid var(--border-subtle);
+    transition: margin-left 0.2s ease;
+  }
+  body.toc-hidden .sidebar { margin-left: calc(var(--sidebar-w) * -1); }
+  .toc-heading {
+    font-size: 11px;
+    font-weight: 700;
+    text-transform: uppercase;
+    letter-spacing: 0.06em;
+    color: var(--text-muted);
+    margin: 0 0 10px 8px;
+  }
+  .toc-list { list-style: none; margin: 0; padding: 0; }
+  .toc-item a {
+    display: block;
+    padding: 4px 8px;
+    border-radius: 6px;
+    color: var(--text-muted);
+    text-decoration: none;
+    font-size: 13px;
+    line-height: 1.45;
+    overflow: hidden;
+    text-overflow: ellipsis;
+    white-space: nowrap;
+    border-left: 2px solid transparent;
+  }
+  .toc-item a:hover { color: var(--text); background: var(--surface-subtle); }
+  .toc-item a.active {
+    color: var(--accent);
+    background: var(--accent-soft);
+    border-left-color: var(--accent);
+    font-weight: 600;
+  }
+  .toc-item.lvl-1 a { font-weight: 600; color: var(--text); }
+  .toc-item.lvl-2 a { padding-left: 16px; }
+  .toc-item.lvl-3 a { padding-left: 26px; font-size: 12.5px; }
+  .toc-item.toc-turn a { margin-top: 8px; font-weight: 600; color: var(--text); }
+  .toc-empty { font-size: 12.5px; color: var(--text-muted); padding: 4px 8px; }
+
+  .main {
+    flex: 1;
+    min-width: 0;
+    padding: 28px 28px 72px;
+  }
+  .container {
+    max-width: var(--content-max);
+    margin: 0 auto;
+    transition: max-width 0.2s ease;
+  }
+  .cwd-bar {
+    font-family: var(--font-mono);
+    font-size: 12px;
+    color: var(--text-muted);
+    margin: -10px 0 14px;
+    overflow: hidden;
+    text-overflow: ellipsis;
+    white-space: nowrap;
+  }
+
+  .doc-card {
+    background: var(--surface);
+    border: 1px solid var(--border-subtle);
+    border-radius: 12px;
+    padding: 32px 38px;
+    box-shadow: var(--shadow);
+  }
+  .turn { margin-bottom: 22px; }
+  .turn-header {
+    display: flex;
+    align-items: center;
+    justify-content: space-between;
+    gap: 8px;
+    margin-bottom: 10px;
+    padding-bottom: 8px;
+    border-bottom: 1px solid var(--border-subtle);
+    font-size: 12.5px;
+    color: var(--text-muted);
+  }
+  .turn-role {
+    display: inline-flex;
+    align-items: center;
+    gap: 6px;
+    font-weight: 700;
+    color: var(--text);
+  }
+  .badge {
+    display: inline-block;
+    font-size: 11px;
+    font-weight: 600;
+    padding: 1px 7px;
+    border-radius: 999px;
+    background: var(--badge-bg);
+    color: var(--text-muted);
+  }
+  .turn-user .doc-card {
+    background: var(--user-bg);
+    border-color: var(--user-border);
+    padding: 18px 24px;
+  }
+  .turn-intermediate .doc-card { opacity: 0.88; border-style: dashed; }
+  .turn-selected .doc-card { border-color: var(--accent); }
+
+  .single-nav {
+    display: flex;
+    align-items: center;
+    justify-content: space-between;
+    gap: 10px;
+    margin-bottom: 14px;
+    font-size: 12.5px;
+    color: var(--text-muted);
+  }
+  .single-nav-btns { display: flex; align-items: center; gap: 6px; }
+
+  .md-body > *:first-child { margin-top: 0; }
+  .md-body > *:last-child { margin-bottom: 0; }
+  .md-body h1, .md-body h2, .md-body h3, .md-body h4 {
+    font-weight: 700;
+    line-height: 1.35;
+    margin: 1.6em 0 0.65em;
+    color: var(--text);
+    letter-spacing: -0.01em;
+  }
+  .md-body h1 { font-size: 1.75em; padding-bottom: 0.35em; border-bottom: 1px solid var(--border); }
+  .md-body h2 { font-size: 1.4em; padding-bottom: 0.25em; border-bottom: 1px solid var(--border-subtle); }
+  .md-body h3 { font-size: 1.16em; }
+  .md-body h4 { font-size: 1.02em; }
+  .md-body p { margin: 0 0 1em; }
+  .md-body ul, .md-body ol { margin: 0 0 1em; padding-left: 1.65em; }
+  .md-body li { margin: 0.3em 0; }
+  .md-body li > p { margin: 0.35em 0; }
+  .md-body a { color: var(--accent); text-decoration: none; }
+  .md-body a:hover { text-decoration: underline; }
+  .md-body hr { border: none; border-top: 1px solid var(--border); margin: 1.8em 0; }
+  .md-body blockquote {
+    margin: 1em 0;
+    padding: 0.7em 1.1em;
+    background: var(--quote-bg);
+    border-left: 4px solid var(--quote-border);
+    border-radius: 0 6px 6px 0;
+    color: var(--text-muted);
+  }
+  .md-body blockquote > *:last-child { margin-bottom: 0; }
+  .md-body code {
+    font-family: var(--font-mono);
+    font-size: 0.87em;
+    background: var(--code-bg);
+    padding: 0.18em 0.42em;
+    border-radius: 5px;
+    word-break: break-word;
+  }
+
+  .code-wrap, .mermaid-card {
+    position: relative;
+    margin: 1.2em 0;
+    border: 1px solid var(--border);
+    border-radius: 8px;
+    overflow: hidden;
+    background: var(--pre-bg);
+  }
+  .code-bar {
+    display: flex;
+    align-items: center;
+    justify-content: space-between;
+    gap: 8px;
+    padding: 5px 12px;
+    background: var(--surface-subtle);
+    border-bottom: 1px solid var(--border-subtle);
+    font-family: var(--font-mono);
+    font-size: 11.5px;
+    color: var(--text-muted);
+  }
+  .bar-actions { display: inline-flex; align-items: center; gap: 6px; }
+  .code-copy {
+    border: 1px solid var(--border);
+    background: var(--surface);
+    color: var(--text-muted);
+    font-family: var(--font-sans);
+    font-size: 11.5px;
+    padding: 2px 8px;
+    border-radius: 5px;
+    cursor: pointer;
+  }
+  .code-copy:hover { color: var(--text); }
+  .code-wrap pre {
+    margin: 0;
+    padding: 14px 16px;
+    overflow-x: auto;
+    line-height: 1.55;
+    background: transparent !important;
+  }
+  .code-wrap pre code {
+    background: transparent !important;
+    padding: 0;
+    font-size: 13.5px;
+    word-break: normal;
+  }
+
+  .mermaid-stage {
+    padding: 18px 16px;
+    background: var(--surface);
+    overflow-x: auto;
+    text-align: center;
+  }
+  .mermaid-stage svg {
+    max-width: 100%;
+    height: auto;
+  }
+  .mermaid-source {
+    display: none;
+    margin: 0;
+    padding: 14px 16px;
+    overflow-x: auto;
+    font-family: var(--font-mono);
+    font-size: 13px;
+    line-height: 1.55;
+    background: var(--pre-bg);
+  }
+  .mermaid-card.show-source .mermaid-stage { display: none; }
+  .mermaid-card.show-source .mermaid-source { display: block; }
+  .mermaid-err {
+    text-align: left;
+    padding: 10px 12px;
+    margin-bottom: 10px;
+    border-radius: 6px;
+    background: var(--danger-bg);
+    color: var(--danger);
+    font-family: var(--font-mono);
+    font-size: 12px;
+    white-space: pre-wrap;
+  }
+
+  /* Zoom modal for Mermaid */
+  .modal-backdrop {
+    position: fixed;
+    inset: 0;
+    z-index: 80;
+    display: none;
+    align-items: center;
+    justify-content: center;
+    background: rgba(0, 0, 0, 0.72);
+    padding: 24px;
+  }
+  .modal-backdrop.open { display: flex; }
+  .modal-panel {
+    width: min(96vw, 1500px);
+    height: min(92vh, 1000px);
+    background: var(--surface);
+    border: 1px solid var(--border);
+    border-radius: 12px;
+    display: flex;
+    flex-direction: column;
+    overflow: hidden;
+  }
+  .modal-bar {
+    display: flex;
+    align-items: center;
+    justify-content: space-between;
+    padding: 10px 14px;
+    background: var(--surface-subtle);
+    border-bottom: 1px solid var(--border);
+    font-size: 13px;
+    font-weight: 600;
+  }
+  .modal-body {
+    flex: 1;
+    overflow: auto;
+    padding: 24px;
+    display: flex;
+    align-items: center;
+    justify-content: center;
+  }
+  .modal-body svg {
+    transform-origin: center center;
+    transition: transform 0.12s ease;
+    max-width: none;
+  }
+
+  .table-wrap {
+    margin: 1.2em 0;
+    overflow-x: auto;
+    border: 1px solid var(--border);
+    border-radius: 8px;
+  }
+  .md-body table {
+    width: 100%;
+    border-collapse: collapse;
+    font-size: 14px;
+    line-height: 1.6;
+  }
+  .md-body th, .md-body td {
+    padding: 9px 13px;
+    border-bottom: 1px solid var(--border-subtle);
+    border-right: 1px solid var(--border-subtle);
+    text-align: left;
+    vertical-align: top;
+  }
+  .md-body th:last-child, .md-body td:last-child { border-right: none; }
+  .md-body tr:last-child td { border-bottom: none; }
+  .md-body th { background: var(--surface-subtle); font-weight: 600; }
+  .md-body tbody tr:nth-child(even) { background: rgba(127, 127, 127, 0.04); }
+  .md-body img { max-width: 100%; height: auto; border-radius: 6px; }
+  .md-body input[type="checkbox"] { margin-right: 0.45em; transform: translateY(1px); }
+
+  .raw-pre {
+    margin: 0;
+    white-space: pre-wrap;
+    word-break: break-word;
+    font-family: var(--font-mono);
+    font-size: 13.5px;
+    line-height: 1.65;
+  }
+
+  .toast {
+    position: fixed;
+    right: 20px;
+    bottom: 20px;
+    z-index: 90;
+    padding: 8px 14px;
+    border-radius: 8px;
+    background: var(--text);
+    color: var(--surface);
+    font-size: 13px;
+    opacity: 0;
+    transform: translateY(6px);
+    transition: opacity 0.2s, transform 0.2s;
+    pointer-events: none;
+  }
+  .toast.show { opacity: 1; transform: translateY(0); }
+
+  @media (max-width: 1024px) {
+    .sidebar {
+      position: fixed;
+      left: 0;
+      z-index: 35;
+      box-shadow: 4px 0 18px rgba(0, 0, 0, 0.15);
+    }
+    .doc-card { padding: 22px 20px; }
+    .main { padding: 18px 14px 56px; }
+    .doc-meta { display: none; }
+  }
+  @media print {
+    .topbar, .sidebar, .single-nav, .code-copy, .toast, .cwd-bar { display: none !important; }
+    body { background: #fff; color: #000; }
+    .main { padding: 0; }
+    .container { max-width: 100%; }
+    .doc-card { border: none; box-shadow: none; padding: 0; }
+  }
+</style>
+</head>
+<body>
+<header class="topbar">
+  <div class="topbar-left">
+    <button id="btn-toc" class="btn" title="目次の表示切替 (m)">☰ 目次</button>
+    <span id="agent-pill" class="agent-pill"></span>
+    <div id="doc-title" class="doc-title"></div>
+    <div id="doc-meta" class="doc-meta"></div>
+  </div>
+  <div class="topbar-actions">
+    <div id="mode-seg" class="seg" style="display:none;">
+      <button id="mode-single" type="button">最新</button>
+      <button id="mode-all" type="button">会話全体</button>
+    </div>
+    <button id="btn-width" class="btn" title="本文幅切替 (w)">幅</button>
+    <button id="btn-raw" class="btn" title="元の Markdown を表示 (r)">Raw</button>
+    <button id="btn-copy" class="btn" title="Markdown をコピー">コピー</button>
+    <button id="btn-theme" class="btn" title="ライト/ダーク切替 (t)">◐</button>
+  </div>
+</header>
+
+<div class="layout">
+  <aside class="sidebar">
+    <div class="toc-heading">Contents</div>
+    <ul id="toc-list" class="toc-list"></ul>
+  </aside>
+  <main class="main">
+    <div id="content-root" class="container"></div>
+  </main>
+</div>
+
+<div id="mermaid-modal" class="modal-backdrop">
+  <div class="modal-panel">
+    <div class="modal-bar">
+      <span>Mermaid Diagram</span>
+      <div class="bar-actions">
+        <button id="modal-zoom-out" class="code-copy" type="button">-</button>
+        <button id="modal-zoom-reset" class="code-copy" type="button">100%</button>
+        <button id="modal-zoom-in" class="code-copy" type="button">+</button>
+        <button id="modal-close" class="code-copy" type="button">閉じる (Esc)</button>
+      </div>
+    </div>
+    <div id="modal-body" class="modal-body"></div>
+  </div>
+</div>
+
+<div id="toast" class="toast"></div>
+
+<script id="agent-data" type="application/json">__PAYLOAD_JSON__</script>
+<script src="https://cdn.jsdelivr.net/npm/marked@15/marked.min.js"></script>
+<script src="https://cdn.jsdelivr.net/npm/dompurify@3/dist/purify.min.js"></script>
+<script src="https://cdn.jsdelivr.net/npm/@highlightjs/cdn-assets@11/highlight.min.js"></script>
+<script src="https://cdn.jsdelivr.net/npm/mermaid@11/dist/mermaid.min.js"></script>
+<script src="https://cdn.jsdelivr.net/npm/katex@0.16/dist/katex.min.js"></script>
+<script src="https://cdn.jsdelivr.net/npm/katex@0.16/dist/contrib/auto-render.min.js"></script>
+<script>
+(function () {
+  const data = JSON.parse(document.getElementById("agent-data").textContent);
+  const root = document.getElementById("content-root");
+  const tocList = document.getElementById("toc-list");
+  const agentPill = document.getElementById("agent-pill");
+  const titleEl = document.getElementById("doc-title");
+  const metaEl = document.getElementById("doc-meta");
+  const modeSeg = document.getElementById("mode-seg");
+  const btnSingle = document.getElementById("mode-single");
+  const btnAll = document.getElementById("mode-all");
+  const btnToc = document.getElementById("btn-toc");
+  const btnWidth = document.getElementById("btn-width");
+  const btnRaw = document.getElementById("btn-raw");
+  const btnCopy = document.getElementById("btn-copy");
+  const btnTheme = document.getElementById("btn-theme");
+  const toastEl = document.getElementById("toast");
+  const modal = document.getElementById("mermaid-modal");
+  const modalBody = document.getElementById("modal-body");
+
+  let modalZoom = 1;
+  let mermaidSeq = 0;
+
+  const assistantIndices = data.messages
+    .map((m, i) => (m.role === "assistant" ? i : -1))
+    .filter((i) => i >= 0);
+
+  let state = {
+    mode: data.initialMode || "single",
+    selectedIdx: data.selectedIndex >= 0 ? data.selectedIndex : data.messages.length - 1,
+    raw: false,
+    wide: localStorage.getItem("agent-view-wide") === "1",
+    theme: localStorage.getItem("agent-view-theme") ||
+      (window.matchMedia && window.matchMedia("(prefers-color-scheme: dark)").matches ? "dark" : "light"),
+    tocHidden: window.innerWidth < 1024,
+  };
+
+  function showToast(msg) {
+    toastEl.textContent = msg;
+    toastEl.classList.add("show");
+    clearTimeout(showToast._t);
+    showToast._t = setTimeout(() => toastEl.classList.remove("show"), 1800);
+  }
+
+  function applyTheme() {
+    document.documentElement.setAttribute("data-theme", state.theme);
+    const l = document.getElementById("hljs-light");
+    const d = document.getElementById("hljs-dark");
+    if (l && d) {
+      l.disabled = state.theme === "dark";
+      d.disabled = state.theme !== "dark";
+    }
+    btnTheme.textContent = state.theme === "dark" ? "☀" : "☾";
+    localStorage.setItem("agent-view-theme", state.theme);
+  }
+
+  function applyLayoutPrefs() {
+    document.body.classList.toggle("wide", state.wide);
+    btnWidth.classList.toggle("active", state.wide);
+    document.body.classList.toggle("toc-hidden", state.tocHidden);
+    btnToc.classList.toggle("active", !state.tocHidden);
+    btnRaw.classList.toggle("active", state.raw);
+  }
+
+  function escapeHtml(s) {
+    return s
+      .replace(/&/g, "&amp;")
+      .replace(/</g, "&lt;")
+      .replace(/>/g, "&gt;")
+      .replace(/"/g, "&quot;");
+  }
+
+  function openMermaidModal(svgHtml) {
+    modalZoom = 1;
+    modalBody.innerHTML = svgHtml;
+    const svg = modalBody.querySelector("svg");
+    if (svg) svg.style.transform = "scale(1)";
+    document.getElementById("modal-zoom-reset").textContent = "100%";
+    modal.classList.add("open");
+  }
+
+  function setModalZoom(z) {
+    modalZoom = Math.max(0.3, Math.min(4, z));
+    const svg = modalBody.querySelector("svg");
+    if (svg) svg.style.transform = "scale(" + modalZoom.toFixed(2) + ")";
+    document.getElementById("modal-zoom-reset").textContent = Math.round(modalZoom * 100) + "%";
+  }
+
+  function closeModal() {
+    modal.classList.remove("open");
+    modalBody.innerHTML = "";
+  }
+
+  function renderMarkdownToHtml(md) {
+    if (typeof window.marked === "undefined") {
+      return '<pre class="raw-pre">' + escapeHtml(md) + "</pre>";
+    }
+    marked.setOptions({ gfm: true, breaks: false });
+    const rawHtml = marked.parse(md);
+    if (typeof window.DOMPurify !== "undefined") {
+      return DOMPurify.sanitize(rawHtml, {
+        ADD_ATTR: ["target", "rel"],
+      });
+    }
+    return rawHtml;
+  }
+
+  function enhanceMarkdownElement(container) {
+    container.querySelectorAll("a[href]").forEach((a) => {
+      const href = a.getAttribute("href") || "";
+      if (/^https?:\/\//i.test(href)) {
+        a.setAttribute("target", "_blank");
+        a.setAttribute("rel", "noopener noreferrer");
+      }
+    });
+
+    container.querySelectorAll("table").forEach((tbl) => {
+      if (tbl.parentElement && tbl.parentElement.classList.contains("table-wrap")) return;
+      const wrap = document.createElement("div");
+      wrap.className = "table-wrap";
+      tbl.parentNode.insertBefore(wrap, tbl);
+      wrap.appendChild(tbl);
+    });
+
+    container.querySelectorAll("pre").forEach((pre) => {
+      const code = pre.querySelector("code");
+      if (!code) return;
+      const cls = code.className || "";
+      const langMatch = cls.match(/language-([\w+-]+)/);
+      const lang = langMatch ? langMatch[1].toLowerCase() : "";
+      const rawText = code.textContent || "";
+
+      if (lang === "mermaid") {
+        const card = document.createElement("div");
+        card.className = "mermaid-card";
+
+        const bar = document.createElement("div");
+        bar.className = "code-bar";
+        const label = document.createElement("span");
+        label.textContent = "mermaid";
+
+        const actions = document.createElement("div");
+        actions.className = "bar-actions";
+
+        const toggleBtn = document.createElement("button");
+        toggleBtn.type = "button";
+        toggleBtn.className = "code-copy";
+        toggleBtn.textContent = "Source";
+        toggleBtn.addEventListener("click", () => {
+          const showing = card.classList.toggle("show-source");
+          toggleBtn.textContent = showing ? "Diagram" : "Source";
+        });
+
+        const zoomBtn = document.createElement("button");
+        zoomBtn.type = "button";
+        zoomBtn.className = "code-copy";
+        zoomBtn.textContent = "拡大";
+
+        const copyBtn = document.createElement("button");
+        copyBtn.type = "button";
+        copyBtn.className = "code-copy";
+        copyBtn.textContent = "Copy";
+        copyBtn.addEventListener("click", () => {
+          navigator.clipboard.writeText(rawText).then(() => {
+            copyBtn.textContent = "Copied";
+            setTimeout(() => (copyBtn.textContent = "Copy"), 1400);
+          });
+        });
+
+        actions.appendChild(toggleBtn);
+        actions.appendChild(zoomBtn);
+        actions.appendChild(copyBtn);
+        bar.appendChild(label);
+        bar.appendChild(actions);
+
+        const stage = document.createElement("div");
+        stage.className = "mermaid-stage";
+        stage.dataset.mermaidSrc = rawText;
+        stage.textContent = "Rendering diagram…";
+
+        zoomBtn.addEventListener("click", () => {
+          const svg = stage.querySelector("svg");
+          if (svg) openMermaidModal(svg.outerHTML);
+        });
+
+        const srcPre = document.createElement("pre");
+        srcPre.className = "mermaid-source";
+        srcPre.textContent = rawText;
+
+        card.appendChild(bar);
+        card.appendChild(stage);
+        card.appendChild(srcPre);
+        pre.replaceWith(card);
+        return;
+      }
+
+      if (typeof window.hljs !== "undefined") {
+        try {
+          if (lang && hljs.getLanguage(lang)) {
+            code.innerHTML = hljs.highlight(rawText, { language: lang }).value;
+          } else {
+            hljs.highlightElement(code);
+          }
+        } catch (_) {}
+      }
+
+      const wrap = document.createElement("div");
+      wrap.className = "code-wrap";
+      const bar = document.createElement("div");
+      bar.className = "code-bar";
+      const label = document.createElement("span");
+      label.textContent = lang || "text";
+      const copyBtn = document.createElement("button");
+      copyBtn.type = "button";
+      copyBtn.className = "code-copy";
+      copyBtn.textContent = "Copy";
+      copyBtn.addEventListener("click", () => {
+        navigator.clipboard.writeText(rawText).then(() => {
+          copyBtn.textContent = "Copied";
+          setTimeout(() => (copyBtn.textContent = "Copy"), 1400);
+        });
+      });
+      bar.appendChild(label);
+      bar.appendChild(copyBtn);
+      pre.parentNode.insertBefore(wrap, pre);
+      wrap.appendChild(bar);
+      wrap.appendChild(pre);
+    });
+
+    if (typeof window.renderMathInElement === "function") {
+      try {
+        renderMathInElement(container, {
+          delimiters: [
+            { left: "$$", right: "$$", display: true },
+            { left: "$", right: "$", display: false },
+            { left: "\\(", right: "\\)", display: false },
+            { left: "\\[", right: "\\]", display: true },
+          ],
+          ignoredTags: ["script", "noscript", "style", "textarea", "pre", "code"],
+          throwOnError: false,
+        });
+      } catch (_) {}
+    }
+  }
+
+  async function runMermaid() {
+    const stages = Array.from(root.querySelectorAll(".mermaid-stage[data-mermaid-src]"));
+    if (!stages.length) return;
+    if (typeof window.mermaid === "undefined") {
+      stages.forEach((stage) => {
+        stage.innerHTML = '<div class="mermaid-err">Mermaid CDN could not be loaded (offline?). Toggle Source to inspect code.</div>';
+      });
+      return;
+    }
+
+    mermaid.initialize({
+      startOnLoad: false,
+      theme: state.theme === "dark" ? "dark" : "default",
+      securityLevel: "loose",
+    });
+
+    for (const stage of stages) {
+      const src = stage.dataset.mermaidSrc || "";
+      const id = "mmd-" + (++mermaidSeq);
+      try {
+        const res = await mermaid.render(id, src);
+        stage.innerHTML = res.svg;
+        if (typeof res.bindFunctions === "function") res.bindFunctions(stage);
+      } catch (err) {
+        const msg = err && err.message ? err.message : String(err);
+        stage.innerHTML =
+          '<div class="mermaid-err">Mermaid syntax error: ' + escapeHtml(msg) + "</div>" +
+          '<pre class="raw-pre" style="text-align:left">' + escapeHtml(src) + "</pre>";
+      }
+    }
+  }
+
+  function getActiveMarkdownText() {
+    if (state.mode === "single" || data.isSingleDoc) {
+      const m = data.messages[state.selectedIdx];
+      return m ? m.content : "";
+    }
+    return data.messages
+      .map((m) => (m.role === "user" ? "## User\n\n" : "## Assistant\n\n") + m.content)
+      .join("\n\n---\n\n");
+  }
+
+  function buildToc() {
+    tocList.innerHTML = "";
+    const entries = [];
+    let hid = 0;
+
+    if (state.mode === "all" && !data.isSingleDoc) {
+      root.querySelectorAll(".turn").forEach((turnEl, idx) => {
+        const turnId = "turn-" + idx;
+        turnEl.id = turnId;
+        const roleLabel = turnEl.dataset.label || ("Turn " + (idx + 1));
+        entries.push({ id: turnId, text: roleLabel, cls: "toc-turn" });
+        turnEl.querySelectorAll(".md-body h1, .md-body h2").forEach((h) => {
+          const id = "h-" + (++hid);
+          h.id = id;
+          entries.push({
+            id,
+            text: h.textContent.trim(),
+            cls: h.tagName === "H1" ? "lvl-2" : "lvl-3",
+          });
+        });
+      });
+    } else {
+      root.querySelectorAll(".md-body h1, .md-body h2, .md-body h3").forEach((h) => {
+        const id = "h-" + (++hid);
+        h.id = id;
+        const lvl = h.tagName === "H1" ? "lvl-1" : h.tagName === "H2" ? "lvl-2" : "lvl-3";
+        entries.push({ id, text: h.textContent.trim(), cls: lvl });
+      });
+    }
+
+    if (!entries.length) {
+      const li = document.createElement("li");
+      li.className = "toc-empty";
+      li.textContent = "見出しはありません";
+      tocList.appendChild(li);
+      return;
+    }
+
+    const linkMap = new Map();
+    entries.forEach((e) => {
+      const li = document.createElement("li");
+      li.className = "toc-item " + e.cls;
+      const a = document.createElement("a");
+      a.href = "#" + e.id;
+      a.textContent = e.text;
+      a.title = e.text;
+      li.appendChild(a);
+      tocList.appendChild(li);
+      linkMap.set(e.id, a);
+    });
+
+    if (buildToc._observer) buildToc._observer.disconnect();
+    const observer = new IntersectionObserver(
+      (obsEntries) => {
+        const visible = obsEntries.filter((e) => e.isIntersecting);
+        if (!visible.length) return;
+        const topId = visible[0].target.id;
+        linkMap.forEach((a, id) => a.classList.toggle("active", id === topId));
+      },
+      { rootMargin: "-60px 0px -75% 0px", threshold: 0 }
+    );
+    entries.forEach((e) => {
+      const el = document.getElementById(e.id);
+      if (el) observer.observe(el);
+    });
+    buildToc._observer = observer;
+  }
+
+  function renderBody(el, mdText) {
+    if (state.raw) {
+      const pre = document.createElement("pre");
+      pre.className = "raw-pre";
+      pre.textContent = mdText;
+      el.appendChild(pre);
+    } else {
+      const div = document.createElement("div");
+      div.className = "md-body";
+      div.innerHTML = renderMarkdownToHtml(mdText);
+      enhanceMarkdownElement(div);
+      el.appendChild(div);
+    }
+  }
+
+  function moveResponse(delta) {
+    if (data.isSingleDoc || state.mode !== "single" || assistantIndices.length <= 1) return;
+    const pos = assistantIndices.indexOf(state.selectedIdx);
+    const nextPos = pos + delta;
+    if (nextPos >= 0 && nextPos < assistantIndices.length) {
+      state.selectedIdx = assistantIndices[nextPos];
+      render();
+      window.scrollTo(0, 0);
+    }
+  }
+
+  function render() {
+    agentPill.textContent = data.agent || "agent";
+    titleEl.textContent = data.title;
+    root.innerHTML = "";
+
+    if (data.cwd) {
+      const cwdBar = document.createElement("div");
+      cwdBar.className = "cwd-bar";
+      cwdBar.textContent = data.cwd;
+      cwdBar.title = data.sourcePath || data.cwd;
+      root.appendChild(cwdBar);
+    }
+
+    if (!data.isSingleDoc && data.messages.length > 1) {
+      modeSeg.style.display = "inline-flex";
+      btnSingle.classList.toggle("active", state.mode === "single");
+      btnAll.classList.toggle("active", state.mode === "all");
+      btnAll.textContent = "会話全体 (" + data.messages.length + ")";
+    }
+
+    if (state.mode === "single" || data.isSingleDoc) {
+      const m = data.messages[state.selectedIdx] || data.messages[data.messages.length - 1];
+      const parts = [];
+      if (m.createdAt) parts.push(m.createdAt);
+      if (m.model) parts.push(m.model);
+      parts.push(m.content.length.toLocaleString() + " chars");
+      metaEl.textContent = parts.join(" · ");
+
+      if (!data.isSingleDoc && assistantIndices.length > 1) {
+        const pos = assistantIndices.indexOf(state.selectedIdx);
+        const nav = document.createElement("div");
+        nav.className = "single-nav";
+        const info = document.createElement("span");
+        info.textContent =
+          "Response " + (pos >= 0 ? pos + 1 : 1) + " / " + assistantIndices.length +
+          (m.isIntermediate ? " (途中メッセージ)" : "");
+        const btns = document.createElement("div");
+        btns.className = "single-nav-btns";
+
+        const prevBtn = document.createElement("button");
+        prevBtn.className = "btn";
+        prevBtn.textContent = "← 前";
+        prevBtn.disabled = pos <= 0;
+        prevBtn.addEventListener("click", () => moveResponse(-1));
+
+        const nextBtn = document.createElement("button");
+        nextBtn.className = "btn";
+        nextBtn.textContent = "次 →";
+        nextBtn.disabled = pos < 0 || pos >= assistantIndices.length - 1;
+        nextBtn.addEventListener("click", () => moveResponse(1));
+
+        btns.appendChild(prevBtn);
+        btns.appendChild(nextBtn);
+        nav.appendChild(info);
+        nav.appendChild(btns);
+        root.appendChild(nav);
+      }
+
+      const card = document.createElement("article");
+      card.className = "doc-card";
+      renderBody(card, m.content);
+      root.appendChild(card);
+    } else {
+      const totalChars = data.messages.reduce((acc, m) => acc + m.content.length, 0);
+      metaEl.textContent = data.messages.length + " messages · " + totalChars.toLocaleString() + " chars";
+
+      let userNum = 0;
+      let asstNum = 0;
+      data.messages.forEach((m, i) => {
+        const wrap = document.createElement("section");
+        const cls = ["turn", m.role === "user" ? "turn-user" : "turn-assistant"];
+        if (m.isIntermediate) cls.push("turn-intermediate");
+        if (i === state.selectedIdx) cls.push("turn-selected");
+        wrap.className = cls.join(" ");
+
+        const label = m.role === "user"
+          ? "User #" + (++userNum)
+          : "Assistant #" + (++asstNum) + (m.isIntermediate ? " (途中)" : "");
+        wrap.dataset.label = label;
+
+        const card = document.createElement("article");
+        card.className = "doc-card";
+
+        const header = document.createElement("div");
+        header.className = "turn-header";
+        const left = document.createElement("div");
+        left.className = "turn-role";
+        left.textContent = label;
+        if (m.model) {
+          const b = document.createElement("span");
+          b.className = "badge";
+          b.textContent = m.model;
+          left.appendChild(b);
+        }
+        const right = document.createElement("span");
+        right.textContent = m.createdAt || "";
+        header.appendChild(left);
+        header.appendChild(right);
+
+        card.appendChild(header);
+        renderBody(card, m.content);
+        wrap.appendChild(card);
+        root.appendChild(wrap);
+      });
+    }
+
+    buildToc();
+    if (!state.raw) {
+      runMermaid();
+    }
+  }
+
+  btnSingle.addEventListener("click", () => { state.mode = "single"; render(); window.scrollTo(0, 0); });
+  btnAll.addEventListener("click", () => { state.mode = "all"; render(); });
+  btnToc.addEventListener("click", () => { state.tocHidden = !state.tocHidden; applyLayoutPrefs(); });
+  btnWidth.addEventListener("click", () => {
+    state.wide = !state.wide;
+    localStorage.setItem("agent-view-wide", state.wide ? "1" : "0");
+    applyLayoutPrefs();
+  });
+  btnRaw.addEventListener("click", () => { state.raw = !state.raw; applyLayoutPrefs(); render(); });
+  btnCopy.addEventListener("click", () => {
+    navigator.clipboard.writeText(getActiveMarkdownText()).then(() => showToast("Markdown をコピーしました"));
+  });
+  btnTheme.addEventListener("click", () => {
+    state.theme = state.theme === "dark" ? "light" : "dark";
+    applyTheme();
+    if (!state.raw && root.querySelector(".mermaid-card")) render();
+  });
+
+  document.getElementById("modal-close").addEventListener("click", closeModal);
+  document.getElementById("modal-zoom-in").addEventListener("click", () => setModalZoom(modalZoom + 0.2));
+  document.getElementById("modal-zoom-out").addEventListener("click", () => setModalZoom(modalZoom - 0.2));
+  document.getElementById("modal-zoom-reset").addEventListener("click", () => setModalZoom(1));
+  modal.addEventListener("click", (e) => { if (e.target === modal) closeModal(); });
+
+  document.addEventListener("keydown", (e) => {
+    if (e.metaKey || e.ctrlKey || e.altKey) return;
+    if (e.key === "Escape" && modal.classList.contains("open")) { closeModal(); return; }
+    if (modal.classList.contains("open")) return;
+    if (e.key === "ArrowLeft") moveResponse(-1);
+    else if (e.key === "ArrowRight") moveResponse(1);
+    else if (e.key === "r") btnRaw.click();
+    else if (e.key === "t") btnTheme.click();
+    else if (e.key === "w") btnWidth.click();
+    else if (e.key === "m") btnToc.click();
+    else if (e.key === "a" && !data.isSingleDoc) {
+      state.mode = state.mode === "single" ? "all" : "single";
+      render();
+    }
+  });
+
+  applyTheme();
+  applyLayoutPrefs();
+  render();
+})();
+</script>
+</body>
+</html>
+"""
+
+
+if __name__ == "__main__":
+    main()

@@ -16,6 +16,8 @@
     "alt-[": "tab.prev",
     "alt-shift-r": "tab.rename",
     "alt-shift-x": "tab.close",
+    "alt-m": "mod.open:md-preview-now",
+    "alt-shift-m": "mod.open:md-preview",
     "alt-v": "pane.split:right",
     "alt-shift-v": "pane.split:down",
     "alt-h": "pane.go:left",

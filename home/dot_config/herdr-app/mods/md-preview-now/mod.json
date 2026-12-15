@@ -1,0 +1,20 @@
+{
+  "place": "none",
+  "title": "Markdown Preview (Focused)",
+  "overlay": {
+    "kind": "popup",
+    "at": "top",
+    "offset": 40,
+    "width": 340,
+    "height": 56
+  },
+  "palette": [
+    {
+      "title": "Markdown Preview: Focused Agent",
+      "command": "mod.open",
+      "args": { "name": "md-preview-now" },
+      "group": "Preview",
+      "words": "markdown mermaid html preview agent quick now"
+    }
+  ]
+}

@@ -36,7 +36,7 @@ and do not pad sections to fill a template.
   Links are `[[id:UUID][Title]]`.
 - `#+filetags: :draft:` is the capture default. The repo uses almost no other
   filetags; do not invent tags.
-- Commit message: `note: zk/<file>`. Commit the note path only; do not push.
+- Commit message: `note: zk/<file>`. Commit the note path only, then push.
 - Default repo: `~/ghq/github.com/hushin/notes`. `ZK_NOTES_ROOT` overrides it
   for dry runs and evals; do not set it in normal use.
 - Do not touch `archives/`, `daily/`, `journal/`, `lifelog/`, or `gtd/` here.
@@ -93,7 +93,7 @@ python3 -B ~/.agents/skills/zk-session-note/scripts/find_related.py --query "<ti
 
 - If a note covers the same topic (the same concept, not just a shared word),
   update it instead of creating a duplicate. Append a `* 追記 YYYY-MM-DD`
-  section at the end, preserving the existing structure, then commit.
+  section at the end, preserving the existing structure, then commit and push.
 - If it is related but distinct, create a new note and link it inline at the
   first natural mention.
 - If nothing useful comes back, create a new note.
@@ -160,18 +160,22 @@ python3 -B ~/.agents/skills/zk-session-note/scripts/check_note.py <path>
 Fix every error. Warnings are advisory; take them seriously when they point at
 a broken link, an empty section, or a duplicate title.
 
-### 6. Commit
+### 6. Commit and push
 
 ```bash
 repo="${ZK_NOTES_ROOT:-$HOME/ghq/github.com/hushin/notes}"
 git -C "$repo" add "zk/<file>"
 git -C "$repo" commit -m "note: zk/<file>" -- "zk/<file>"
+git -C "$repo" push
 ```
 
-Commit only the note path. Do not push: Emacs's notes-git sync owns the push,
-and pushing here can race it. If a rebase or merge is already in progress, stop
-and report instead of committing into it. If the commit fails, report the error;
-do not retry blindly.
+Commit only the note path, then push. If a rebase or merge is already in
+progress, stop and report instead of committing into it. If `git push` is
+rejected because the remote is ahead and the working tree is clean, run
+`git -C "$repo" pull --rebase` and push once more; never force-push. If commit,
+rebase, or push fails (or the tree is dirty on a rejected push), stop and report
+the error. Skip push only when `ZK_NOTES_ROOT` is set and no remote is
+configured.
 
 ### 7. Report
 
@@ -181,12 +185,12 @@ Keep it short, in Japanese unless the session was English:
 zk にまとめました: `zk/20261112193000-cloudflare_d1_バックアップ運用.org`
 - 残したもの: 決定2件、コマンド3つ、ハマりどころ1件
 - リンク: [[id:...][Cloudflare Backup]]
-- commit: 1a2b3c4
+- commit: 1a2b3c4 (pushed)
 - 分割候補: ... (only if any)
 ```
 
-Mention when you updated an existing note instead of creating one. Mention that
-push is left to Emacs.
+Mention when you updated an existing note instead of creating one, and note if
+push failed or was skipped.
 
 ## Example shape
 

@@ -1,0 +1,254 @@
+#!/usr/bin/env python3
+"""sync-private-dotfiles: Symlink files from ~/ghq/github.com/hushin/private-dotfiles/home into ~."""
+
+from __future__ import annotations
+
+import argparse
+import json
+import os
+import shutil
+import sys
+from pathlib import Path
+
+IGNORED_NAMES = {".DS_Store", "Thumbs.db", ".gitkeep"}
+DIR_LINK_MARKERS = {"SKILL.md", ".symlink-dir"}
+
+
+def default_repo_dir() -> Path:
+    env = os.environ.get("PRIVATE_DOTFILES_DIR")
+    if env:
+        return Path(env).expanduser()
+    return Path.home() / "ghq" / "github.com" / "hushin" / "private-dotfiles"
+
+
+def default_state_file() -> Path:
+    return Path.home() / ".local" / "state" / "private-dotfiles" / "links.json"
+
+
+def norm_path(p: Path) -> Path:
+    return Path(os.path.normpath(os.path.abspath(str(p))))
+
+
+def symlink_target_resolved(link: Path) -> Path:
+    raw = os.readlink(link)
+    target = Path(raw)
+    if not target.is_absolute():
+        target = link.parent / target
+    return norm_path(target)
+
+
+def is_under(path: Path, base: Path) -> bool:
+    try:
+        norm_path(path).relative_to(norm_path(base))
+        return True
+    except ValueError:
+        return False
+
+
+def is_dir_link_unit(directory: Path) -> bool:
+    for marker in DIR_LINK_MARKERS:
+        if (directory / marker).exists():
+            return True
+    return False
+
+
+def collect_desired(source_root: Path) -> dict[str, Path]:
+    desired: dict[str, Path] = {}
+
+    def walk(current: Path) -> None:
+        try:
+            entries = sorted(current.iterdir(), key=lambda p: p.name)
+        except OSError:
+            return
+        for entry in entries:
+            if entry.name in IGNORED_NAMES:
+                continue
+            rel = entry.relative_to(source_root).as_posix()
+            if entry.is_dir() and not entry.is_symlink():
+                if is_dir_link_unit(entry):
+                    desired[rel] = norm_path(entry)
+                else:
+                    walk(entry)
+            else:
+                desired[rel] = norm_path(entry)
+
+    walk(source_root)
+    return desired
+
+
+def load_state(state_file: Path) -> list[str]:
+    if not state_file.is_file():
+        return []
+    try:
+        data = json.loads(state_file.read_text(encoding="utf-8"))
+        links = data.get("links", [])
+        if isinstance(links, list):
+            return [x for x in links if isinstance(x, str)]
+    except (OSError, json.JSONDecodeError):
+        pass
+    return []
+
+
+def save_state(state_file: Path, links: list[str]) -> None:
+    state_file.parent.mkdir(parents=True, exist_ok=True)
+    tmp = state_file.with_suffix(state_file.suffix + ".tmp")
+    payload = json.dumps({"links": sorted(set(links))}, indent=2, ensure_ascii=False) + "\n"
+    tmp.write_text(payload, encoding="utf-8")
+    os.replace(tmp, state_file)
+
+
+def remove_existing_for_force(dst: Path) -> None:
+    if dst.is_symlink() or dst.is_file():
+        dst.unlink()
+    elif dst.is_dir():
+        shutil.rmtree(dst)
+
+
+def create_symlink(src: Path, dst: Path) -> None:
+    dst.parent.mkdir(parents=True, exist_ok=True)
+    os.symlink(str(src), str(dst), target_is_directory=src.is_dir())
+
+
+def sync(
+    repo_dir: Path,
+    target_home: Path,
+    state_file: Path,
+    *,
+    dry_run: bool = False,
+    force: bool = False,
+    verbose: bool = False,
+    status_only: bool = False,
+) -> int:
+    source_root = repo_dir / "home"
+    if not source_root.is_dir():
+        if verbose or status_only:
+            print(f"sync-private-dotfiles: {source_root} が存在しないためスキップします")
+        return 0
+
+    repo_norm = norm_path(repo_dir)
+    desired = collect_desired(source_root)
+    prev_links = load_state(state_file)
+
+    managed_links: set[str] = set()
+    read_only = dry_run or status_only
+
+    # 1. Remove stale symlinks that are no longer in private-dotfiles/home
+    for rel in sorted(set(prev_links) - set(desired.keys())):
+        dst = target_home / Path(rel)
+        if not dst.is_symlink():
+            continue
+        target = symlink_target_resolved(dst)
+        if not is_under(target, repo_norm):
+            continue
+        if status_only:
+            print(f"stale    ~/{rel} -> {target}")
+        elif dry_run:
+            print(f"[dry-run] unlink ~/{rel}")
+        else:
+            dst.unlink()
+            print(f"private-dotfiles: unlink ~/{rel}")
+
+    # 2. Create or update desired symlinks
+    for rel, src in desired.items():
+        dst = target_home / Path(rel)
+
+        # If a directory unit replaced previously linked child files, clean empty dir if safe
+        if src.is_dir() and dst.is_dir() and not dst.is_symlink():
+            try:
+                if not any(dst.iterdir()):
+                    if not read_only:
+                        dst.rmdir()
+            except OSError:
+                pass
+
+        if dst.is_symlink():
+            current = symlink_target_resolved(dst)
+            if current == src:
+                managed_links.add(rel)
+                if status_only:
+                    print(f"ok       ~/{rel} -> {src}")
+                elif verbose:
+                    print(f"ok: ~/{rel}")
+                continue
+            if is_under(current, repo_norm) or force:
+                if status_only:
+                    print(f"outdated ~/{rel} -> {current} (expected {src})")
+                elif dry_run:
+                    print(f"[dry-run] relink ~/{rel} -> {src}")
+                else:
+                    dst.unlink()
+                    create_symlink(src, dst)
+                    managed_links.add(rel)
+                    print(f"private-dotfiles: relink ~/{rel} -> {src}")
+            else:
+                print(
+                    f"private-dotfiles: warning: ~/{rel} は別の symlink ({current}) のためスキップします (--force で上書き)",
+                    file=sys.stderr,
+                )
+            continue
+
+        if dst.exists():
+            if force:
+                if status_only:
+                    print(f"conflict ~/{rel} (exists; would overwrite with --force)")
+                elif dry_run:
+                    print(f"[dry-run] replace ~/{rel} -> {src}")
+                else:
+                    remove_existing_for_force(dst)
+                    create_symlink(src, dst)
+                    managed_links.add(rel)
+                    print(f"private-dotfiles: replace ~/{rel} -> {src}")
+            else:
+                if status_only:
+                    print(f"conflict ~/{rel} (already exists)")
+                else:
+                    print(
+                        f"private-dotfiles: warning: ~/{rel} は既に存在するためスキップします (--force で上書き)",
+                        file=sys.stderr,
+                    )
+            continue
+
+        if status_only:
+            print(f"missing  ~/{rel} -> {src}")
+        elif dry_run:
+            print(f"[dry-run] link ~/{rel} -> {src}")
+        else:
+            create_symlink(src, dst)
+            managed_links.add(rel)
+            print(f"private-dotfiles: link ~/{rel} -> {src}")
+
+    if not read_only:
+        save_state(state_file, sorted(managed_links))
+
+    return 0
+
+
+def parse_args(argv: list[str]) -> argparse.Namespace:
+    parser = argparse.ArgumentParser(
+        description="Sync files from private-dotfiles/home into the home directory via symlinks."
+    )
+    parser.add_argument("-n", "--dry-run", action="store_true", help="Show planned changes without modifying files")
+    parser.add_argument("-v", "--verbose", action="store_true", help="Also print unchanged links")
+    parser.add_argument("--force", action="store_true", help="Overwrite conflicting existing files/directories")
+    parser.add_argument("--status", action="store_true", help="Show sync status without modifying files")
+    parser.add_argument("--repo", type=Path, default=default_repo_dir(), help="Path to private-dotfiles repository")
+    parser.add_argument("--target", type=Path, default=Path.home(), help="Target home directory")
+    parser.add_argument("--state", type=Path, default=default_state_file(), help="State file tracking managed links")
+    return parser.parse_args(argv)
+
+
+def main(argv: list[str] | None = None) -> int:
+    args = parse_args(sys.argv[1:] if argv is None else argv)
+    return sync(
+        repo_dir=args.repo.expanduser(),
+        target_home=args.target.expanduser(),
+        state_file=args.state.expanduser(),
+        dry_run=args.dry_run,
+        force=args.force,
+        verbose=args.verbose,
+        status_only=args.status,
+    )
+
+
+if __name__ == "__main__":
+    raise SystemExit(main())

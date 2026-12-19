@@ -1,0 +1,12 @@
+{{- if and .personal (ne .chezmoi.os "windows") -}}
+#!/bin/sh
+# ~/ghq/github.com/hushin/private-dotfiles/home 配下の個人用ファイルを ~ にシンボリックリンクで同期する。
+set -eu
+
+repo="$HOME/ghq/github.com/hushin/private-dotfiles"
+[ -d "$repo/home" ] || exit 0
+[ -x "$HOME/bin/sync-private-dotfiles" ] || exit 0
+command -v python3 >/dev/null 2>&1 || exit 0
+
+exec "$HOME/bin/sync-private-dotfiles"
+{{- end }}

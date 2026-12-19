@@ -7,6 +7,8 @@ raycast-commands/
 
 {{- if .personal }}
 Library/Application Support/xbar/plugins/backup-memo.1h.sh
+{{- else }}
+.chezmoiscripts/1_windows/run_always_after_90_sync-private-dotfiles.ps1
 {{- end }}
 
 {{ if ne .chezmoi.os "linux" }}
@@ -29,10 +31,3 @@ Documents/
 {{ end }}
 
 symlink-src/
-
-{{- /* 暗号化した個人用ファイルは、age の秘密鍵があるマシンだけに置く(初回は鍵の取り出し後、もう一度 apply する) */}}
-{{- if not (stat (joinPath .chezmoi.homeDir ".config/chezmoi/key.txt")) }}
-.agents/skills/kakeibo-review
-{{- end }}
-.agents/skills/kakeibo-review/**/.DS_Store
-.agents/skills/kakeibo-review/.DS_Store

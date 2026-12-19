@@ -25,12 +25,27 @@ def default_state_file() -> Path:
     return Path.home() / ".local" / "state" / "private-dotfiles" / "links.json"
 
 
-def norm_path(p: Path) -> Path:
-    return Path(os.path.normpath(os.path.abspath(str(p))))
+def strip_win_extended_prefix(raw: str) -> str:
+    for prefix in ("\\\\?\\UNC\\", "\\??\\UNC\\"):
+        if raw.startswith(prefix):
+            return "\\\\" + raw[len(prefix):]
+    for prefix in ("\\\\?\\", "\\??\\"):
+        if raw.startswith(prefix):
+            return raw[len(prefix):]
+    return raw
+
+
+def norm_path(p: Path | str) -> Path:
+    s = strip_win_extended_prefix(str(p))
+    return Path(os.path.normpath(os.path.abspath(s)))
+
+
+def paths_equal(a: Path, b: Path) -> bool:
+    return os.path.normcase(str(norm_path(a))) == os.path.normcase(str(norm_path(b)))
 
 
 def symlink_target_resolved(link: Path) -> Path:
-    raw = os.readlink(link)
+    raw = strip_win_extended_prefix(os.readlink(link))
     target = Path(raw)
     if not target.is_absolute():
         target = link.parent / target
@@ -38,8 +53,10 @@ def symlink_target_resolved(link: Path) -> Path:
 
 
 def is_under(path: Path, base: Path) -> bool:
+    a = Path(os.path.normcase(str(norm_path(path))))
+    b = Path(os.path.normcase(str(norm_path(base))))
     try:
-        norm_path(path).relative_to(norm_path(base))
+        a.relative_to(b)
         return True
     except ValueError:
         return False
@@ -163,7 +180,7 @@ def sync(
 
         if dst.is_symlink():
             current = symlink_target_resolved(dst)
-            if current == src:
+            if paths_equal(current, src):
                 managed_links.add(rel)
                 if status_only:
                     print(f"ok       ~/{rel} -> {src}")

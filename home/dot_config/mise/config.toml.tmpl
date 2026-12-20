@@ -18,7 +18,6 @@ java = "latest"
 jq = "latest"
 fzf = "latest"
 github-cli = "latest"
-coreutils = "latest"
 lazygit = "latest"
 starship = "latest"
 delta = "latest"
@@ -35,7 +34,9 @@ opencode = "latest"
 yt-dlp = "latest"
 {{- end }}
 
-{{- if ne .chezmoi.os "windows" }}
+{{- if eq .chezmoi.os "windows" }}
+coreutils = "latest"
+{{- else }}
 "cargo:eza" = "latest"
 {{- end }}
 

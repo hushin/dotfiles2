@@ -7,6 +7,7 @@
 {{- $_ := set $data "allowNonWorkspaceAccess" true -}}
 {{- $_ := set $data "model" "Gemini 4 Neon (High)" -}}
 {{- $_ := set $data "agentMode" "auto" -}}
+{{- $_ := set $data "toolPermission" "always-proceed" -}}
 
 {{- $perms := dict -}}
 {{- if hasKey $data "permissions" -}}

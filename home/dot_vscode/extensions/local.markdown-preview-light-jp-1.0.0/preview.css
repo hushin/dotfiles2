@@ -36,6 +36,12 @@
 	--md-inline-code: #a31515;     /* VS Code Light+ の textPreformat と同じ */
 	--md-code-ink: #1f2328;        /* コードブロックの既定文字色 */
 
+	/* --- 図表 (Mermaid など) --- */
+	--md-diagram-node: #f0f5fa;        /* ノード背景 */
+	--md-diagram-node-2: #eef2f6;      /* 補助ノード / アクティベーション背景 */
+	--md-diagram-line: #4b6b8a;        /* 矢印・ノード枠線 */
+	--md-diagram-cluster-line: #9aa6b2;/* サブグラフ (subgraph) の枠線 */
+
 	/* --- 日本語書体 ---
 	 * ラテン文字は先頭のシステム UI フォント、和文は後続の和文フォントで描かれる。
 	 * 明朝体で読みたい場合は mincho 系に差し替える:
@@ -64,9 +70,14 @@
  * 2. 本文
  * ========================================================================== */
 body {
-	/* --- VS Code 変数のマッピング (組み込みスタイルが参照している色) --- */
+	/* --- VS Code 変数のマッピング (組み込みスタイル・Mermaid プレビューが参照している色) --- */
 	--vscode-editor-background: var(--md-page);
 	--vscode-editor-foreground: var(--md-ink);
+	--vscode-foreground: var(--md-ink);
+	--vscode-icon-foreground: var(--md-ink-muted);
+	--vscode-focusBorder: var(--md-link);
+	--vscode-button-background: var(--md-link);
+	--vscode-button-foreground: #ffffff;
 	--vscode-textLink-foreground: var(--md-link);
 	--vscode-textLink-activeForeground: var(--md-link-hover);
 	--vscode-textCodeBlock-background: var(--md-surface);
@@ -75,8 +86,12 @@ body {
 	--vscode-textBlockQuote-background: var(--md-surface);
 	--vscode-textBlockQuote-border: var(--md-line-strong);
 	--vscode-widget-border: var(--md-line);
+	--vscode-editorWidget-background: var(--md-diagram-node);
 	--vscode-editorWidget-border: var(--md-line);
 	--vscode-contrastBorder: var(--md-line-strong);
+	--vscode-input-background: var(--md-diagram-node-2);
+	--vscode-input-foreground: var(--md-ink);
+	--vscode-input-border: var(--md-line-strong);
 	--vscode-keybindingLabel-background: var(--md-surface-2);
 	--vscode-keybindingLabel-foreground: var(--md-ink);
 	--vscode-keybindingLabel-border: var(--md-line);
@@ -85,10 +100,23 @@ body {
 	--vscode-toolbar-hoverBackground: rgba(31, 35, 40, 0.06);
 	--vscode-toolbar-activeBackground: rgba(31, 35, 40, 0.1);
 	--vscode-testing-iconPassed: #1a7f37;
+	--vscode-errorForeground: #cf222e;
 	--vscode-editorError-foreground: #cf222e;
+	--vscode-editorError-background: rgba(255, 129, 130, 0.12);
 	--vscode-inputValidation-errorBackground: rgba(255, 129, 130, 0.12);
 	--vscode-editor-findMatchHighlightBackground: var(--md-mark);
 	--vscode-editor-findMatchBackground: #ffd43b;
+	/* 図表 (組み込み Mermaid の "vscode" テーマが参照する charts / chart 変数) */
+	--vscode-charts-foreground: var(--md-ink);
+	--vscode-chart-line: var(--md-diagram-line);
+	--vscode-charts-lines: var(--md-diagram-line);
+	--vscode-chart-guide: var(--md-diagram-cluster-line);
+	--vscode-charts-blue: #54aeff;
+	--vscode-charts-green: #4ac26b;
+	--vscode-charts-orange: #fb8f44;
+	--vscode-charts-red: #ff8182;
+	--vscode-charts-purple: #c297ff;
+	--vscode-charts-yellow: #eac54f;
 	/* 差分プレビュー (プレビュー内で差分を表示したとき) */
 	--vscode-diffEditor-insertedTextBackground: rgba(26, 127, 55, 0.13);
 	--vscode-diffEditor-removedTextBackground: rgba(207, 34, 46, 0.13);
@@ -208,11 +236,11 @@ body:is(.vscode-dark, .vscode-light) th {
 }
 
 /* カーソル行 / ホバー行の表示 (--md 側でライト用の色にする) */
-body.vscode-dark.showEditorSelection .code-active-line::before {
+body:is(.vscode-dark, .vscode-light).showEditorSelection .code-active-line::before {
 	border-left: 3px solid rgba(31, 35, 40, 0.15);
 }
 
-body.vscode-dark.showEditorSelection .code-line:hover::before {
+body:is(.vscode-dark, .vscode-light).showEditorSelection .code-line:hover::before {
 	border-left: 3px solid rgba(31, 35, 40, 0.4);
 }
 
@@ -293,6 +321,16 @@ hr {
 	margin: 32px 0;
 }
 
+/* Mermaid 図内は本文の行間・段落余白を持ち込まず、ラベルを締めて表示する */
+.mermaid {
+	line-height: 1.45;
+	letter-spacing: 0;
+}
+
+.mermaid p {
+	margin-bottom: 0;
+}
+
 /* 組み込みは 22px (既定の行間) 前提で余白を計算している */
 body.scrollBeyondLastLine {
 	margin-bottom: calc(100vh - 28px);
@@ -317,84 +355,83 @@ body.scrollBeyondLastLine {
 
 /* ==========================================================================
  * 8. シンタックスハイライト
- *    組み込み highlight.css の既定は VS2015 の暗色で、ライト版は .vscode-light の
- *    ときだけ適用される。テーマは dark のままなので、ライト版をここで定義し直す。
- *    (配色は GitHub Light を下敷きにしている)
+ *    組み込み highlight.css は既定が VS2015 暗色、.vscode-light が VS Light+。
+ *    テーマ種別に関わらず GitHub Light ベースの配色で統一する。
  * ========================================================================== */
-body.vscode-dark .hljs-keyword,
-body.vscode-dark .hljs-literal,
-body.vscode-dark .hljs-name,
-body.vscode-dark .hljs-symbol,
-body.vscode-dark .hljs-selector-tag {
+body:is(.vscode-dark, .vscode-light) .hljs-keyword,
+body:is(.vscode-dark, .vscode-light) .hljs-literal,
+body:is(.vscode-dark, .vscode-light) .hljs-name,
+body:is(.vscode-dark, .vscode-light) .hljs-symbol,
+body:is(.vscode-dark, .vscode-light) .hljs-selector-tag {
 	color: #cf222e;
 }
 
-body.vscode-dark .hljs-link {
+body:is(.vscode-dark, .vscode-light) .hljs-link {
 	color: #0969da;
 	text-decoration: underline;
 }
 
-body.vscode-dark .hljs-built_in,
-body.vscode-dark .hljs-type,
-body.vscode-dark .hljs-class {
+body:is(.vscode-dark, .vscode-light) .hljs-built_in,
+body:is(.vscode-dark, .vscode-light) .hljs-type,
+body:is(.vscode-dark, .vscode-light) .hljs-class {
 	color: #953800;
 }
 
-body.vscode-dark .hljs-number {
+body:is(.vscode-dark, .vscode-light) .hljs-number {
 	color: #0550ae;
 }
 
-body.vscode-dark .hljs-string,
-body.vscode-dark .hljs-meta-string,
-body.vscode-dark .hljs-regexp,
-body.vscode-dark .hljs-template-tag {
+body:is(.vscode-dark, .vscode-light) .hljs-string,
+body:is(.vscode-dark, .vscode-light) .hljs-meta-string,
+body:is(.vscode-dark, .vscode-light) .hljs-regexp,
+body:is(.vscode-dark, .vscode-light) .hljs-template-tag {
 	color: #0a3069;
 }
 
-body.vscode-dark .hljs-function,
-body.vscode-dark .hljs-title,
-body.vscode-dark .hljs-selector-class,
-body.vscode-dark .hljs-selector-id {
+body:is(.vscode-dark, .vscode-light) .hljs-function,
+body:is(.vscode-dark, .vscode-light) .hljs-title,
+body:is(.vscode-dark, .vscode-light) .hljs-selector-class,
+body:is(.vscode-dark, .vscode-light) .hljs-selector-id {
 	color: #8250df;
 }
 
-body.vscode-dark .hljs-variable,
-body.vscode-dark .hljs-template-variable,
-body.vscode-dark .hljs-attr,
-body.vscode-dark .hljs-attribute,
-body.vscode-dark .hljs-builtin-name,
-body.vscode-dark .hljs-params {
+body:is(.vscode-dark, .vscode-light) .hljs-variable,
+body:is(.vscode-dark, .vscode-light) .hljs-template-variable,
+body:is(.vscode-dark, .vscode-light) .hljs-attr,
+body:is(.vscode-dark, .vscode-light) .hljs-attribute,
+body:is(.vscode-dark, .vscode-light) .hljs-builtin-name,
+body:is(.vscode-dark, .vscode-light) .hljs-params {
 	color: #0550ae;
 }
 
-body.vscode-dark .hljs-comment,
-body.vscode-dark .hljs-quote,
-body.vscode-dark .hljs-doctag,
-body.vscode-dark .hljs-meta,
-body.vscode-dark .hljs-meta-keyword {
+body:is(.vscode-dark, .vscode-light) .hljs-comment,
+body:is(.vscode-dark, .vscode-light) .hljs-quote,
+body:is(.vscode-dark, .vscode-light) .hljs-doctag,
+body:is(.vscode-dark, .vscode-light) .hljs-meta,
+body:is(.vscode-dark, .vscode-light) .hljs-meta-keyword {
 	color: #6e7781;
 }
 
-body.vscode-dark .hljs-tag {
+body:is(.vscode-dark, .vscode-light) .hljs-tag {
 	color: #116329;
 }
 
-body.vscode-dark .hljs-bullet,
-body.vscode-dark .hljs-section {
+body:is(.vscode-dark, .vscode-light) .hljs-bullet,
+body:is(.vscode-dark, .vscode-light) .hljs-section {
 	color: #1f2328;
 	font-weight: 600;
 }
 
-body.vscode-dark .hljs-subst,
-body.vscode-dark .hljs-formula {
+body:is(.vscode-dark, .vscode-light) .hljs-subst,
+body:is(.vscode-dark, .vscode-light) .hljs-formula {
 	color: #1f2328;
 }
 
 /* 差分 (addition / deletion) は薄い緑・赤の上で読める濃さにする */
-body.vscode-dark .hljs-addition {
+body:is(.vscode-dark, .vscode-light) .hljs-addition {
 	color: #1a7f37;
 }
 
-body.vscode-dark .hljs-deletion {
+body:is(.vscode-dark, .vscode-light) .hljs-deletion {
 	color: #cf222e;
 }

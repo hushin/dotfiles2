@@ -3035,13 +3035,17 @@ HTML_TEMPLATE = r"""<!DOCTYPE html>
     border-radius: 6px;
     transition: background 0.12s ease;
   }
-  .md-block:hover {
+  .md-block:hover:not(:has(.md-block:hover)) {
     background: rgba(127, 127, 127, 0.045);
   }
   .md-block.has-comments {
     box-shadow: inset 3px 0 0 var(--comment-border);
     padding-left: 10px;
     margin-left: -10px;
+  }
+  .md-block.md-list-item.has-comments {
+    padding-left: 8px;
+    margin-left: 0;
   }
   .block-comment-btn {
     position: absolute;
@@ -3065,7 +3069,11 @@ HTML_TEMPLATE = r"""<!DOCTYPE html>
     z-index: 5;
     padding: 0;
   }
-  .md-block:hover > .block-comment-btn,
+  .md-block.md-list-item > .block-comment-btn {
+    left: -44px;
+    top: 2px;
+  }
+  .md-block:hover:not(:has(.md-block:hover)) > .block-comment-btn,
   .block-comment-btn:focus {
     opacity: 1;
   }
@@ -3386,6 +3394,7 @@ HTML_TEMPLATE = r"""<!DOCTYPE html>
     .main { padding: 18px 14px 56px; }
     .doc-meta { display: none; }
     .block-comment-btn { left: -20px; }
+    .md-block.md-list-item > .block-comment-btn { left: -34px; }
   }
   @media print {
     .topbar, .sidebar, .review-panel, .sel-popover, .block-comment-btn,
@@ -3914,41 +3923,74 @@ HTML_TEMPLATE = r"""<!DOCTYPE html>
       return "```" + lang + "\n" + lines + suffix + "\n```";
     }
     const clone = blockEl.cloneNode(true);
-    clone.querySelectorAll(".block-comment-btn").forEach((n) => n.remove());
+    clone.querySelectorAll(".block-comment-btn, .inline-thread, .inline-composer").forEach((n) => n.remove());
+    if (blockEl.tagName === "LI") {
+      const cloneNoSub = clone.cloneNode(true);
+      cloneNoSub.querySelectorAll("ul, ol").forEach((n) => n.remove());
+      const ownTxt = (cloneNoSub.innerText || cloneNoSub.textContent || "").trim().replace(/\n{3,}/g, "\n\n");
+      if (ownTxt) {
+        return ownTxt.length > 280 ? ownTxt.slice(0, 280) + "…" : ownTxt;
+      }
+    }
     const txt = (clone.innerText || clone.textContent || "").trim().replace(/\n{3,}/g, "\n\n");
     return txt.length > 280 ? txt.slice(0, 280) + "…" : txt;
   }
 
   function attachCommentableBlocks(mdBody, msgIdx) {
     let lastHeading = "";
-    const children = Array.from(mdBody.children);
-    children.forEach((child, bIdx) => {
-      if (child.tagName === "HR") return;
-      if (/^H[1-4]$/.test(child.tagName)) {
-        lastHeading = child.textContent.trim();
-      }
-      child.classList.add("md-block");
-      child.dataset.msgIdx = String(msgIdx);
-      child.dataset.blockIdx = String(bIdx);
-      child.dataset.heading = lastHeading;
+    let nextBlockIdx = 0;
+
+    function markBlock(el, heading, isListItem) {
+      const bIdx = nextBlockIdx++;
+      el.classList.add("md-block");
+      if (isListItem) el.classList.add("md-list-item");
+      el.dataset.msgIdx = String(msgIdx);
+      el.dataset.blockIdx = String(bIdx);
+      el.dataset.heading = heading;
 
       const btn = document.createElement("button");
       btn.type = "button";
       btn.className = "block-comment-btn";
       btn.textContent = "+";
-      btn.title = "この箇所にコメントを追加";
+      btn.title = isListItem ? "この項目にコメントを追加" : "この箇所にコメントを追加";
       btn.addEventListener("click", (e) => {
         e.stopPropagation();
-        const quote = extractBlockQuote(child);
+        const quote = extractBlockQuote(el);
         openInlineComposer({
           msgIdx,
           blockIdx: bIdx,
-          heading: lastHeading,
+          heading,
           quote,
           editId: null,
         });
       });
-      child.insertBefore(btn, child.firstChild);
+      el.insertBefore(btn, el.firstChild);
+    }
+
+    function walkList(listEl, heading) {
+      const items = Array.from(listEl.children).filter((ch) => ch.tagName === "LI");
+      items.forEach((li) => {
+        markBlock(li, heading, true);
+        Array.from(li.children).forEach((ch) => {
+          if (ch.tagName === "UL" || ch.tagName === "OL") {
+            walkList(ch, heading);
+          }
+        });
+      });
+    }
+
+    Array.from(mdBody.children).forEach((child) => {
+      if (child.tagName === "HR") return;
+      if (/^H[1-4]$/.test(child.tagName)) {
+        lastHeading = child.textContent.trim();
+        markBlock(child, lastHeading, false);
+        return;
+      }
+      if (child.tagName === "UL" || child.tagName === "OL") {
+        walkList(child, lastHeading);
+        return;
+      }
+      markBlock(child, lastHeading, false);
     });
   }
 
@@ -4091,14 +4133,21 @@ HTML_TEMPLATE = r"""<!DOCTYPE html>
       grouped.get(key).push(c);
     }
 
-    const insertAfterAnchor = (msgIdx, blockIdx, node) => {
+    const insertAfterAnchor = (msgIdx, blockIdx, node, markCommented) => {
       const block =
         blockIdx >= 0
           ? root.querySelector('.md-block[data-msg-idx="' + msgIdx + '"][data-block-idx="' + blockIdx + '"]')
           : null;
       if (block && block.parentNode) {
-        block.classList.add("has-comments");
-        block.parentNode.insertBefore(node, block.nextSibling);
+        if (markCommented) block.classList.add("has-comments");
+        if (block.tagName === "LI") {
+          const nestedList = Array.from(block.children).find(
+            (ch) => ch.tagName === "UL" || ch.tagName === "OL"
+          );
+          block.insertBefore(node, nestedList || null);
+        } else {
+          block.parentNode.insertBefore(node, block.nextSibling);
+        }
         return true;
       }
       const card = root.querySelector('.doc-card[data-msg-idx="' + msgIdx + '"]');
@@ -4171,12 +4220,12 @@ HTML_TEMPLATE = r"""<!DOCTYPE html>
         thread.appendChild(item);
       });
 
-      insertAfterAnchor(msgIdx, blockIdx, thread);
+      insertAfterAnchor(msgIdx, blockIdx, thread, true);
     });
 
     if (activeComposer) {
       const compEl = buildInlineComposerEl(activeComposer);
-      insertAfterAnchor(activeComposer.msgIdx, activeComposer.blockIdx, compEl);
+      insertAfterAnchor(activeComposer.msgIdx, activeComposer.blockIdx, compEl, false);
     }
   }
 

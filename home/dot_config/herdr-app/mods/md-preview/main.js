@@ -24,6 +24,7 @@ const AGENT_COLORS = {
   codex: "ansi2",
   terminal: "ansi4",
   markdown: "accent",
+  server: "ansi2",
 };
 
 export default class MdPreviewPicker extends View {
@@ -34,6 +35,7 @@ export default class MdPreviewPicker extends View {
     this.scroll = 0;
     this.listHeight = 360;
     this.sessions = [];
+    this.serverStatus = null; // { running, url, health }
     this.loading = true;
     this.busy = false;
     this.error = null;
@@ -74,9 +76,17 @@ export default class MdPreviewPicker extends View {
       try {
         const args = ["--list-json", "--limit", "30"];
         if (this.ctx.cwd) args.push("--cwd", this.ctx.cwd);
-        const res = await runAgentView(args, 15000);
+        const [res, statusRes] = await Promise.all([
+          runAgentView(args, 15000),
+          runAgentView(["--server-status", "--json-result"], 5000).catch(() => null),
+        ]);
         const parsed = JSON.parse(res.stdout || "[]");
         this.sessions = Array.isArray(parsed) ? parsed : [];
+        if (statusRes?.stdout) {
+          try {
+            this.serverStatus = JSON.parse(statusRes.stdout.trim());
+          } catch {}
+        }
       } catch (err) {
         this.error = String(err?.message || err);
         this.sessions = [];
@@ -141,7 +151,16 @@ export default class MdPreviewPicker extends View {
     }
 
     // 3. Actions / fallbacks
-    const actions = [];
+    const actions = [
+      {
+        kind: "latest",
+        id: "act-latest",
+        title: "Latest Session (Auto-follow on reload)",
+        sub: this.serverStatus?.url
+          ? `Open ${this.serverStatus.url} — reloads always show newest session`
+          : "Open live server root — reloads always show newest session",
+      },
+    ];
     if (this.ctx.focusedTerminal) {
       actions.push({
         kind: "screen",
@@ -149,20 +168,28 @@ export default class MdPreviewPicker extends View {
         terminal: this.ctx.focusedTerminal,
         cwd: this.ctx.focusedCwd,
         title: `Terminal screen (${this.ctx.focusedTerminal})`,
-        sub: "Capture current terminal output via hc read",
+        sub: "Capture current terminal output via hc read (live on reload)",
       });
     }
     actions.push({
       kind: "file",
       id: "act-file",
       title: "Open Markdown file…",
-      sub: "Pick a local .md file and preview as HTML",
+      sub: "Pick a local .md file and preview via live server",
     });
+    if (this.serverStatus?.running) {
+      actions.push({
+        kind: "stop-server",
+        id: "act-stop-server",
+        title: "Stop preview server",
+        sub: `Stop background server at ${this.serverStatus.url || "localhost"}`,
+      });
+    }
     const filteredActions = actions.filter(
-      (a) => !q || [a.title, a.sub].join(" ").toLowerCase().includes(q),
+      (a) => !q || [a.title, a.sub, a.kind].join(" ").toLowerCase().includes(q),
     );
     if (filteredActions.length) {
-      out.push({ kind: "head", id: "h-other", title: "Other" });
+      out.push({ kind: "head", id: "h-other", title: "Server & Other" });
       out.push(...filteredActions);
     }
 
@@ -171,6 +198,22 @@ export default class MdPreviewPicker extends View {
 
   openItem(item, fullConv, cx) {
     if (!item || this.busy) return;
+    if (item.kind === "stop-server") {
+      this.busy = true;
+      cx.notify();
+      cx.spawn(async (cx) => {
+        try {
+          await runAgentView(["--stop-server", "--json-result"], 8000);
+          this.serverStatus = { ...(this.serverStatus || {}), running: false };
+          notify({ title: "Markdown Preview", body: "Stopped local preview server", level: "info", timeout: 2200 });
+        } catch (err) {
+          notify({ title: "Stop server failed", body: String(err?.message || err), level: "error" });
+        }
+        this.busy = false;
+        cx.notify();
+      });
+      return;
+    }
     if (item.kind === "file") {
       this.busy = true;
       cx.notify();
@@ -193,7 +236,9 @@ export default class MdPreviewPicker extends View {
     const args = ["--json-result"];
     if (fullConv) args.push("--all");
 
-    if (item.kind === "agent") {
+    if (item.kind === "latest") {
+      args.push("--latest");
+    } else if (item.kind === "agent") {
       if (item.agentKey) args.push("--agent", item.agentKey);
       if (item.cwd) args.push("--cwd", item.cwd);
       if (item.address) args.push("--terminal", item.address);
@@ -224,8 +269,8 @@ export default class MdPreviewPicker extends View {
       info = JSON.parse(res.stdout.trim());
     } catch {}
     const detail = info
-      ? `${(info.agent || "agent").toUpperCase()} · ${info.title}${info.hasMermaid ? " · Mermaid" : ""}`
-      : "Opened HTML preview in browser";
+      ? `${(info.agent || "agent").toUpperCase()} · ${info.title}${info.hasMermaid ? " · Mermaid" : ""}${info.serverPort ? ` · :${info.serverPort}` : ""}`
+      : "Opened live preview in browser";
     notify({ title: "Markdown Preview", body: detail, level: "success", timeout: 2500 });
     this.close();
   }
@@ -242,7 +287,7 @@ export default class MdPreviewPicker extends View {
     if (this.at >= pickable.length) this.at = Math.max(0, pickable.length - 1);
     const sel = pickable[this.at] || null;
 
-    const H = { head: 28, agent: 44, session: 52, screen: 44, file: 44 };
+    const H = { head: 28, agent: 44, session: 52, latest: 44, screen: 44, file: 44, "stop-server": 44 };
     const tops = [];
     let y = 0;
     rows.forEach((r) => {
@@ -463,9 +508,23 @@ export default class MdPreviewPicker extends View {
           );
       }
 
-      // screen or file action
-      const tag = r.kind === "screen" ? "screen" : "file";
-      const c = this.badgeColor(t, r.kind === "screen" ? "terminal" : "markdown");
+      // latest, screen, file, or stop-server action
+      const tag =
+        r.kind === "latest"
+          ? "live"
+          : r.kind === "screen"
+            ? "screen"
+            : r.kind === "stop-server"
+              ? "stop"
+              : "file";
+      const c = this.badgeColor(
+        t,
+        r.kind === "latest" || r.kind === "stop-server"
+          ? "server"
+          : r.kind === "screen"
+            ? "terminal"
+            : "markdown",
+      );
       return h_flex()
         .id(r.id)
         .mx(4)
@@ -477,7 +536,7 @@ export default class MdPreviewPicker extends View {
         .cursor_pointer()
         .when(on, (el) => el.bg(t.hover))
         .hover((s) => s.bg(t.hover))
-        .on_click((_e, cx) => this.openItem(r, false, cx))
+        .on_click((_e, cx) => this.openItem(r, r.kind === "latest" ? this.mode === "all" : false, cx))
         .child(
           div()
             .flex_none()
@@ -669,7 +728,11 @@ export default class MdPreviewPicker extends View {
           .text_size(11)
           .text_color(t.dim)
           .child("Enter: Open in browser · Tab: Latest / Full · ↑↓: Select")
-          .child(this.loading ? "Refreshing…" : `${this.sessions.length} sessions`),
+          .child(
+            this.loading
+              ? "Refreshing…"
+              : `${this.sessions.length} sessions${this.serverStatus?.running ? ` · server :${this.serverStatus.health?.port || 47821}` : ""}`,
+          ),
       );
   }
 }

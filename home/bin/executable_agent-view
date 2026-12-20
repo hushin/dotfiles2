@@ -9,12 +9,21 @@ import html
 import json
 import os
 import re
+import secrets
 import shutil
+import signal
+import socket
 import subprocess
 import sys
 import tempfile
+import threading
+import time
+import urllib.error
+import urllib.parse
+import urllib.request
 from dataclasses import dataclass, field
 from datetime import datetime
+from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from pathlib import Path
 from typing import Any
 
@@ -28,6 +37,18 @@ AGY_BRAIN_DIR = Path(
 ) / "brain"
 
 DEFAULT_OUT_DIR = Path(tempfile.gettempdir()) / "agent-view"
+SERVER_VERSION = "2.0.0"
+DEFAULT_HOST = "127.0.0.1"
+DEFAULT_PORT = int(os.environ.get("AGENT_VIEW_PORT", "47821") or "47821")
+SERVER_STATE_PATH = DEFAULT_OUT_DIR / "server.json"
+SERVER_LOG_PATH = DEFAULT_OUT_DIR / "server.log"
+
+_PARSE_CACHE: dict[str, tuple[int, int, str, Any]] = {}
+_PARSE_CACHE_LOCK = threading.Lock()
+
+
+class AgentViewError(Exception):
+    """Logical error during target resolution or rendering."""
 
 USER_REQUEST_RE = re.compile(r"<USER_REQUEST>\s*(.*?)\s*</USER_REQUEST>", re.DOTALL)
 MERMAID_FENCE_RE = re.compile(r"```[ \t]*mermaid\b", re.IGNORECASE)
@@ -576,15 +597,33 @@ def parse_session_file(path: Path, agent_hint: str = "auto") -> ConversationData
     agent = normalize_agent_name(agent_hint)
     if agent == "auto":
         agent = detect_jsonl_agent(path)
+    try:
+        st = path.stat()
+        cache_key = str(path)
+        with _PARSE_CACHE_LOCK:
+            cached = _PARSE_CACHE.get(cache_key)
+            if cached and cached[0] == st.st_mtime_ns and cached[1] == st.st_size and cached[2] == agent:
+                return cached[3]
+    except OSError:
+        st = None
+
     if agent == "pi":
-        return parse_pi_session(path)
-    if agent == "agy":
-        return parse_agy_session(path)
-    if agent == "claude":
-        return parse_claude_session(path)
-    if agent == "codex":
-        return parse_codex_session(path)
-    return parse_pi_session(path)
+        conv = parse_pi_session(path)
+    elif agent == "agy":
+        conv = parse_agy_session(path)
+    elif agent == "claude":
+        conv = parse_claude_session(path)
+    elif agent == "codex":
+        conv = parse_codex_session(path)
+    else:
+        conv = parse_pi_session(path)
+
+    if st is not None:
+        with _PARSE_CACHE_LOCK:
+            if len(_PARSE_CACHE) > 256:
+                _PARSE_CACHE.clear()
+            _PARSE_CACHE[str(path)] = (st.st_mtime_ns, st.st_size, agent, conv)
+    return conv
 
 
 # ---------------------------------------------------------------------------
@@ -694,6 +733,10 @@ def quick_peek_codex(path: Path) -> tuple[str, str, str]:
 def quick_peek_agy(path: Path, conv_id: str) -> tuple[str, str, str]:
     cwd = ""
     title = ""
+    cwd_re = re.compile(
+        r"(?:command working directory|working directory|cwd|workspace)[:\s]+([^\r\n]+)",
+        re.IGNORECASE,
+    )
     try:
         with path.open("r", encoding="utf-8", errors="replace") as fp:
             for i, line in enumerate(fp):
@@ -706,11 +749,21 @@ def quick_peek_agy(path: Path, conv_id: str) -> tuple[str, str, str]:
                     d = json.loads(line)
                 except json.JSONDecodeError:
                     continue
-                if d.get("type") == "USER_INPUT" and isinstance(d.get("content"), str):
-                    txt = clean_user_content(d["content"])
+                dtype = d.get("type", "")
+                content = d.get("content")
+                if not isinstance(content, str):
+                    continue
+                if not cwd and dtype in ("SYSTEM_MESSAGE", "USER_INPUT"):
+                    m = cwd_re.search(content)
+                    if m:
+                        cand = m.group(1).strip().strip("`'\"")
+                        if len(cand) < 260 and ("/" in cand or "\\" in cand):
+                            cwd = cand
+                if dtype == "USER_INPUT" and not title:
+                    txt = clean_user_content(content)
                     title = first_meaningful_line(txt)
-                    if title:
-                        break
+                if cwd and title:
+                    break
     except OSError:
         pass
     return conv_id, cwd, title
@@ -785,8 +838,195 @@ def collect_session_candidates(agent_filter: str = "auto", per_agent_limit: int 
     return results
 
 
+def find_hc_bin() -> str | None:
+    found = shutil.which("hc")
+    if found:
+        return found
+    candidates: list[Path] = []
+    if sys.platform == "win32":
+        local_app = os.environ.get("LOCALAPPDATA")
+        if local_app:
+            candidates.append(Path(local_app) / "Programs" / "herdr-core" / "hc.exe")
+        candidates.append(HOME / "AppData" / "Local" / "Programs" / "herdr-core" / "hc.exe")
+    else:
+        candidates.extend(
+            [
+                HOME / ".local" / "bin" / "hc",
+                Path("/opt/homebrew/bin/hc"),
+                Path("/usr/local/bin/hc"),
+            ]
+        )
+    for cand in candidates:
+        if cand.is_file():
+            return str(cand)
+    return None
+
+
+def normalize_hc_agent(raw: str | None) -> str:
+    if not raw:
+        return ""
+    s = str(raw).strip().lower()
+    if s in ("pi", "pi-coding-agent"):
+        return "pi"
+    if s in ("agy", "antigravity", "antigravity-cli"):
+        return "agy"
+    if s in ("claude", "claude-code", "claude_code"):
+        return "claude"
+    if s in ("codex", "codex-cli"):
+        return "codex"
+    return ""
+
+
+def _subprocess_no_window_kwargs() -> dict[str, Any]:
+    if sys.platform == "win32":
+        return {"creationflags": getattr(subprocess, "CREATE_NO_WINDOW", 0x08000000)}
+    return {}
+
+
+def list_hc_terminals() -> list[dict[str, Any]]:
+    hc_bin = find_hc_bin()
+    if not hc_bin:
+        return []
+    try:
+        res = subprocess.run(
+            [hc_bin, "ls", "--json"],
+            capture_output=True,
+            text=True,
+            encoding="utf-8",
+            errors="replace",
+            timeout=4,
+            check=False,
+            **_subprocess_no_window_kwargs(),
+        )
+        if res.returncode != 0:
+            return []
+        data = json.loads(res.stdout or "{}")
+    except Exception:
+        return []
+
+    raw_terms = data.get("terminals")
+    if not isinstance(raw_terms, list):
+        return []
+
+    out: list[dict[str, Any]] = []
+    for t in raw_terms:
+        if not isinstance(t, dict):
+            continue
+        if t.get("state") != "live":
+            continue
+        raw_agent = str(t.get("agent") or "")
+        agent_key = normalize_hc_agent(raw_agent)
+        out.append(
+            {
+                "address": str(t.get("address") or ""),
+                "name": str(t.get("name") or ""),
+                "agent": raw_agent,
+                "agentKey": agent_key,
+                "isAgent": bool(agent_key),
+                "cwd": str(t.get("cwd") or ""),
+                "status": str(t.get("status") or ""),
+                "turn": t.get("turn", 0),
+                "where": str(t.get("where") or ""),
+            }
+        )
+    out.sort(key=lambda item: (0 if item["isAgent"] else 1, item["address"]))
+    return out
+
+
+def send_hc_reply(terminal: str, text: str, force: bool = False) -> dict[str, Any]:
+    hc_bin = find_hc_bin()
+    if not hc_bin:
+        return {
+            "ok": False,
+            "terminal": terminal,
+            "error": "hc command not found in PATH",
+            "kind": "not_found",
+            "hint": "Install herdr-core (hc) or copy the reply text manually.",
+        }
+    clean_text = text.replace("\r\n", "\n").replace("\r", "\n").strip()
+    if not clean_text:
+        return {
+            "ok": False,
+            "terminal": terminal,
+            "error": "Reply text is empty",
+            "kind": "empty",
+            "hint": "",
+        }
+
+    cmd = [hc_bin, "send", "--json"]
+    if force:
+        cmd.append("--force")
+    cmd.extend([terminal, clean_text])
+
+    try:
+        res = subprocess.run(
+            cmd,
+            capture_output=True,
+            text=True,
+            encoding="utf-8",
+            errors="replace",
+            timeout=75,
+            check=False,
+            **_subprocess_no_window_kwargs(),
+        )
+    except subprocess.TimeoutExpired:
+        return {
+            "ok": False,
+            "terminal": terminal,
+            "error": "hc send timed out (terminal may have an unfinished draft)",
+            "kind": "timeout",
+            "hint": "Finish or clear any draft in the terminal, then retry.",
+        }
+    except Exception as exc:
+        return {
+            "ok": False,
+            "terminal": terminal,
+            "error": str(exc),
+            "kind": "exec_error",
+            "hint": "",
+        }
+
+    if res.returncode == 0:
+        parsed: Any = None
+        try:
+            parsed = json.loads(res.stdout.strip()) if res.stdout.strip() else None
+        except Exception:
+            parsed = res.stdout.strip()
+        return {
+            "ok": True,
+            "terminal": terminal,
+            "exitCode": 0,
+            "result": parsed,
+        }
+
+    err_msg = (res.stderr or res.stdout or f"hc send exited with {res.returncode}").strip()
+    err_kind = "error"
+    err_hint = ""
+    try:
+        err_json = json.loads(res.stderr.strip())
+        if isinstance(err_json, dict) and isinstance(err_json.get("error"), dict):
+            eobj = err_json["error"]
+            err_msg = str(eobj.get("message") or err_msg)
+            err_kind = str(eobj.get("kind") or err_kind)
+            err_hint = str(eobj.get("hint") or "")
+    except Exception:
+        pass
+
+    if res.returncode == 9 and err_kind == "error":
+        err_kind = "blocked"
+
+    return {
+        "ok": False,
+        "terminal": terminal,
+        "exitCode": res.returncode,
+        "error": err_msg,
+        "kind": err_kind,
+        "hint": err_hint,
+    }
+
+
 def read_hc_terminal(address: str, lines: int = 80) -> str:
-    hc_bin = shutil.which("hc")
+    hc_bin = find_hc_bin()
     if not hc_bin:
         return ""
     try:
@@ -798,6 +1038,7 @@ def read_hc_terminal(address: str, lines: int = 80) -> str:
             errors="replace",
             timeout=5,
             check=False,
+            **_subprocess_no_window_kwargs(),
         )
         if res.returncode == 0:
             return strip_ansi(res.stdout)
@@ -887,7 +1128,7 @@ def choose_best_session(
 def build_terminal_fallback(address: str, cwd: str = "") -> ConversationData:
     text = read_hc_terminal(address, lines=500).strip()
     if not text:
-        sys.exit(f"agent-view: could not read terminal output from {address}")
+        raise AgentViewError(f"agent-view: could not read terminal output from {address}")
     return ConversationData(
         agent="terminal",
         conv_id=f"term-{address}",
@@ -948,17 +1189,25 @@ def list_sessions_json(agent_filter: str = "auto", cwd: str | None = None, limit
     return out
 
 
-def resolve_target(args: argparse.Namespace) -> ConversationData:
-    if args.screen_only:
-        if not args.terminal:
-            sys.exit("agent-view: --screen-only requires --terminal <address>")
-        return build_terminal_fallback(args.terminal, cwd=args.cwd or "")
+def resolve_target_params(
+    *,
+    target: str | None = None,
+    agent: str = "auto",
+    cwd: str | None = None,
+    terminal: str | None = None,
+    screen_only: bool = False,
+    allow_stdin: bool = False,
+) -> ConversationData:
+    if screen_only:
+        if not terminal:
+            raise AgentViewError("agent-view: --screen-only requires --terminal <address>")
+        return build_terminal_fallback(terminal, cwd=cwd or "")
 
     # 1. Stdin
-    if args.target == "-":
+    if allow_stdin and target == "-":
         text = sys.stdin.read()
         if not text.strip():
-            sys.exit("agent-view: stdin is empty")
+            raise AgentViewError("agent-view: stdin is empty")
         return ConversationData(
             agent="markdown",
             conv_id="stdin",
@@ -969,11 +1218,11 @@ def resolve_target(args: argparse.Namespace) -> ConversationData:
         )
 
     # 2. Explicit target (file path or session ID prefix)
-    if args.target:
-        target_path = Path(args.target).expanduser()
+    if target:
+        target_path = Path(target).expanduser()
         if target_path.is_file():
             if target_path.suffix.lower() == ".jsonl":
-                return parse_session_file(target_path, agent_hint=args.agent)
+                return parse_session_file(target_path, agent_hint=agent)
             text = target_path.read_text(encoding="utf-8", errors="replace")
             return ConversationData(
                 agent="markdown",
@@ -986,25 +1235,94 @@ def resolve_target(args: argparse.Namespace) -> ConversationData:
             )
 
         # Match session ID prefix across agents
-        cands = collect_session_candidates(agent_filter=args.agent, per_agent_limit=60)
-        matches = [c for c in cands if c.conv_id.startswith(args.target) or c.path.stem.startswith(args.target)]
+        cands = collect_session_candidates(agent_filter=agent, per_agent_limit=60)
+        matches = [c for c in cands if c.conv_id.startswith(target) or c.path.stem.startswith(target)]
         if len(matches) == 1:
             return parse_session_file(matches[0].path, agent_hint=matches[0].agent)
         if len(matches) > 1:
             ids = ", ".join(f"{m.agent}:{m.conv_id[:10]}" for m in matches[:5])
-            sys.exit(f"agent-view: ambiguous session prefix '{args.target}': {ids}")
-        sys.exit(f"agent-view: file or session not found: {args.target}")
+            raise AgentViewError(f"agent-view: ambiguous session prefix '{target}': {ids}")
+        raise AgentViewError(f"agent-view: file or session not found: {target}")
 
     # 3. Auto-resolve from agent / cwd / terminal
-    conv = choose_best_session(args.agent, args.cwd, args.terminal)
+    conv = choose_best_session(agent, cwd, terminal)
     if conv is not None:
         return conv
 
     # 4. Fallback to terminal screen if terminal was given
-    if args.terminal:
-        return build_terminal_fallback(args.terminal, cwd=args.cwd or "")
+    if terminal:
+        return build_terminal_fallback(terminal, cwd=cwd or "")
 
-    sys.exit("agent-view: no matching agent session with responses found")
+    raise AgentViewError("agent-view: no matching agent session with responses found")
+
+
+def resolve_target(args: argparse.Namespace) -> ConversationData:
+    return resolve_target_params(
+        target=args.target,
+        agent=args.agent,
+        cwd=args.cwd,
+        terminal=args.terminal,
+        screen_only=args.screen_only,
+        allow_stdin=True,
+    )
+
+
+def match_live_terminal(
+    conv: ConversationData,
+    terminals: list[dict[str, Any]],
+    explicit_terminal: str | None = None,
+) -> tuple[str | None, str]:
+    live_by_addr = {t["address"]: t for t in terminals if t.get("address")}
+
+    if explicit_terminal and explicit_terminal in live_by_addr:
+        return explicit_terminal, "explicit"
+
+    if conv.agent == "terminal" and conv.source_path.startswith("hc://"):
+        addr = conv.source_path[len("hc://") :]
+        if addr in live_by_addr:
+            return addr, "explicit"
+
+    agent_terms = [t for t in terminals if t.get("agentKey") == conv.agent]
+    if not agent_terms:
+        return None, ""
+
+    if len(agent_terms) == 1:
+        t = agent_terms[0]
+        if conv.cwd and normalize_path_str(t.get("cwd")) == normalize_path_str(conv.cwd):
+            return t["address"], "auto"
+        return t["address"], "agent"
+
+    conv_cwd = normalize_path_str(conv.cwd)
+    pool = agent_terms
+    if conv_cwd:
+        exact = [t for t in agent_terms if normalize_path_str(t.get("cwd")) == conv_cwd]
+        if exact:
+            pool = exact
+        else:
+            related = [
+                t
+                for t in agent_terms
+                if t.get("cwd")
+                and (
+                    normalize_path_str(t["cwd"]).startswith(conv_cwd + "/")
+                    or conv_cwd.startswith(normalize_path_str(t["cwd"]) + "/")
+                )
+            ]
+            if related:
+                pool = related
+
+    if len(pool) == 1:
+        return pool[0]["address"], "auto"
+
+    best_addr = pool[0]["address"]
+    best_score = -1
+    for t in pool[:5]:
+        screen = read_hc_terminal(t["address"], lines=60)
+        score = score_terminal_overlap(screen, conv) if screen else 0
+        if score > best_score:
+            best_score = score
+            best_addr = t["address"]
+    return best_addr, ("auto" if best_score > 0 else "candidate")
 
 
 def select_target_response_index(
@@ -1024,6 +1342,112 @@ def select_target_response_index(
 
     idx = max(0, len(candidates) - max(1, nth))
     return candidates[idx]
+
+
+def build_view_payload(
+    *,
+    target: str | None = None,
+    agent: str = "auto",
+    cwd: str | None = None,
+    terminal: str | None = None,
+    screen_only: bool = False,
+    mode: str = "single",
+    nth: int = 1,
+    include_intermediate: bool = False,
+    server_mode: bool = False,
+    csrf_token: str = "",
+) -> dict[str, Any]:
+    live_terminals = list_hc_terminals() if server_mode else []
+
+    eff_agent = normalize_agent_name(agent)
+    eff_cwd = cwd or ""
+    if terminal and live_terminals:
+        for t in live_terminals:
+            if t.get("address") == terminal:
+                if eff_agent == "auto" and t.get("agentKey"):
+                    eff_agent = t["agentKey"]
+                if not eff_cwd and t.get("cwd"):
+                    eff_cwd = t["cwd"]
+                break
+
+    conv = resolve_target_params(
+        target=target,
+        agent=eff_agent,
+        cwd=eff_cwd or None,
+        terminal=terminal,
+        screen_only=screen_only,
+        allow_stdin=False,
+    )
+    if not conv.messages:
+        raise AgentViewError("agent-view: selected session has no text messages")
+
+    selected_idx = select_target_response_index(
+        conv.messages, nth=nth, include_intermediate=include_intermediate
+    )
+    if selected_idx < 0:
+        selected_idx = len(conv.messages) - 1
+
+    matched_terminal, match_confidence = (
+        match_live_terminal(conv, live_terminals, explicit_terminal=terminal)
+        if server_mode
+        else (terminal, "explicit" if terminal else "")
+    )
+
+    mtime = 0.0
+    try:
+        sp = Path(conv.source_path)
+        if sp.is_file():
+            mtime = sp.stat().st_mtime
+    except OSError:
+        pass
+
+    is_pinned = bool(target)
+    follow_mode = "pinned" if is_pinned else ("terminal" if terminal else ("filter" if (eff_agent != "auto" or eff_cwd) else "latest"))
+
+    return {
+        "agent": conv.agent,
+        "convId": conv.conv_id,
+        "title": conv.title,
+        "sourcePath": conv.source_path,
+        "cwd": conv.cwd,
+        "isSingleDoc": conv.is_single_doc,
+        "initialMode": "single" if conv.is_single_doc else ("all" if mode == "all" else "single"),
+        "selectedIndex": selected_idx,
+        "messages": [
+            {
+                "role": m.role,
+                "content": m.content,
+                "createdAt": m.created_at,
+                "model": m.model,
+                "isIntermediate": m.is_intermediate,
+            }
+            for m in conv.messages
+        ],
+        "serverMode": server_mode,
+        "csrfToken": csrf_token,
+        "loadedAt": datetime.now().strftime("%H:%M:%S"),
+        "mtime": mtime,
+        "followMode": follow_mode,
+        "query": {
+            "target": target or "",
+            "agent": agent or "auto",
+            "cwd": cwd or "",
+            "terminal": terminal or "",
+            "screen": bool(screen_only),
+            "mode": "all" if mode == "all" else "single",
+        },
+        "liveTerminals": live_terminals,
+        "matchedTerminal": matched_terminal,
+        "matchConfidence": match_confidence,
+    }
+
+
+def render_html_from_payload(payload: dict[str, Any]) -> str:
+    json_blob = json.dumps(payload, ensure_ascii=False).replace("</", "<\\/")
+    safe_title = html.escape(str(payload.get("title") or "Agent Preview"))
+    return HTML_TEMPLATE.replace("__PAGE_TITLE__", safe_title).replace(
+        "__PAYLOAD_JSON__", json_blob
+    )
 
 
 def build_html(
@@ -1050,22 +1474,26 @@ def build_html(
             }
             for m in conv.messages
         ],
+        "serverMode": False,
+        "csrfToken": "",
+        "loadedAt": datetime.now().strftime("%H:%M:%S"),
+        "mtime": 0.0,
+        "followMode": "static",
+        "query": {},
+        "liveTerminals": [],
+        "matchedTerminal": None,
+        "matchConfidence": "",
     }
-    json_blob = json.dumps(payload, ensure_ascii=False).replace("</", "<\\/")
-    safe_title = html.escape(conv.title)
-
-    return HTML_TEMPLATE.replace("__PAGE_TITLE__", safe_title).replace(
-        "__PAYLOAD_JSON__", json_blob
-    )
+    return render_html_from_payload(payload)
 
 
-def open_in_browser(path: Path) -> None:
+def open_target_in_browser(target_str: str) -> None:
     if sys.platform == "win32":
         try:
-            os.startfile(str(path.resolve()))  # type: ignore[attr-defined]
+            os.startfile(target_str)  # type: ignore[attr-defined]
         except OSError as exc:
             print(
-                f"agent-view: failed to open in browser: {exc}\nHTML saved at: {path}",
+                f"agent-view: failed to open in browser: {exc}\nTarget: {target_str}",
                 file=sys.stderr,
             )
             sys.exit(1)
@@ -1073,12 +1501,12 @@ def open_in_browser(path: Path) -> None:
 
     opener = shutil.which("open") if sys.platform == "darwin" else shutil.which("xdg-open")
     if not opener:
-        print(f"agent-view: browser opener not found; HTML saved at:\n{path}", file=sys.stderr)
+        print(f"agent-view: browser opener not found; open:\n{target_str}", file=sys.stderr)
         return
 
     try:
         proc = subprocess.Popen(
-            [opener, str(path)],
+            [opener, target_str],
             stdout=subprocess.DEVNULL,
             stderr=subprocess.PIPE,
             text=True,
@@ -1088,7 +1516,7 @@ def open_in_browser(path: Path) -> None:
         )
     except OSError as exc:
         print(
-            f"agent-view: failed to launch '{opener}': {exc}\nHTML saved at: {path}",
+            f"agent-view: failed to launch '{opener}': {exc}\nTarget: {target_str}",
             file=sys.stderr,
         )
         sys.exit(1)
@@ -1100,17 +1528,473 @@ def open_in_browser(path: Path) -> None:
             msg = f"agent-view: '{opener}' exited with {proc.returncode}"
             if detail:
                 msg += f": {detail}"
-            print(f"{msg}\nHTML saved at: {path}", file=sys.stderr)
+            print(f"{msg}\nTarget: {target_str}", file=sys.stderr)
             sys.exit(proc.returncode)
     except subprocess.TimeoutExpired:
         pass
+
+
+def open_in_browser(path: Path) -> None:
+    open_target_in_browser(str(path.resolve()))
+
+
+# ---------------------------------------------------------------------------
+# Local HTTP Server (Live Reload + Session Switcher + hc send Reply)
+# ---------------------------------------------------------------------------
+
+def get_script_mtime() -> float:
+    try:
+        return round(Path(__file__).resolve().stat().st_mtime, 3)
+    except OSError:
+        return 0.0
+
+
+def _parse_bool_param(val: str | None) -> bool:
+    return (val or "").strip().lower() in ("1", "true", "yes", "on")
+
+
+def _parse_int_param(val: str | None, default: int) -> int:
+    if not val:
+        return default
+    try:
+        return int(val)
+    except ValueError:
+        return default
+
+
+class AgentViewHTTPServer(ThreadingHTTPServer):
+    allow_reuse_address = True
+    daemon_threads = True
+
+    def __init__(self, server_address: tuple[str, int], handler_cls: type[BaseHTTPRequestHandler]):
+        super().__init__(server_address, handler_cls)
+        self.csrf_token = secrets.token_hex(16)
+        self.started_at = datetime.now().isoformat(timespec="seconds")
+        self.script_mtime = get_script_mtime()
+
+
+class AgentViewRequestHandler(BaseHTTPRequestHandler):
+    server: AgentViewHTTPServer  # type: ignore[assignment]
+
+    def log_message(self, format: str, *args: Any) -> None:
+        ts = datetime.now().strftime("%H:%M:%S")
+        try:
+            sys.stderr.write(f"[{ts}] {self.address_string()} {format % args}\n")
+            sys.stderr.flush()
+        except Exception:
+            pass
+
+    def _send_bytes(self, status: int, content_type: str, body: bytes) -> None:
+        self.send_response(status)
+        self.send_header("Content-Type", content_type)
+        self.send_header("Content-Length", str(len(body)))
+        self.send_header("Cache-Control", "no-store, no-cache, must-revalidate, max-age=0")
+        self.send_header("Pragma", "no-cache")
+        self.end_headers()
+        self.wfile.write(body)
+
+    def _send_json(self, status: int, obj: Any) -> None:
+        raw = json.dumps(obj, ensure_ascii=False).encode("utf-8")
+        self._send_bytes(status, "application/json; charset=utf-8", raw)
+
+    def _check_csrf(self) -> bool:
+        token = self.headers.get("X-Agent-View-Token", "")
+        return bool(token) and secrets.compare_digest(token, self.server.csrf_token)
+
+    def _read_json_body(self) -> dict[str, Any] | None:
+        try:
+            length = int(self.headers.get("Content-Length", "0") or "0")
+        except ValueError:
+            return None
+        if length <= 0 or length > 2 * 1024 * 1024:
+            return None
+        raw = self.rfile.read(length)
+        try:
+            data = json.loads(raw.decode("utf-8"))
+            return data if isinstance(data, dict) else None
+        except Exception:
+            return None
+
+    def _extract_view_kwargs(self, qs: dict[str, list[str]]) -> dict[str, Any]:
+        def first(k: str) -> str:
+            vals = qs.get(k)
+            return vals[0] if vals else ""
+
+        return {
+            "target": first("path") or first("target") or None,
+            "agent": first("agent") or "auto",
+            "cwd": first("cwd") or None,
+            "terminal": first("terminal") or None,
+            "screen_only": _parse_bool_param(first("screen")),
+            "mode": "all" if first("mode") == "all" else "single",
+            "nth": max(1, _parse_int_param(first("nth"), 1)),
+            "include_intermediate": _parse_bool_param(first("include_intermediate")),
+            "server_mode": True,
+            "csrf_token": self.server.csrf_token,
+        }
+
+    def do_GET(self) -> None:
+        parsed = urllib.parse.urlsplit(self.path)
+        route = parsed.path
+        qs = urllib.parse.parse_qs(parsed.query, keep_blank_values=False)
+
+        if route == "/api/health":
+            self._send_json(
+                200,
+                {
+                    "ok": True,
+                    "app": "agent-view",
+                    "version": SERVER_VERSION,
+                    "scriptMtime": self.server.script_mtime,
+                    "pid": os.getpid(),
+                    "port": self.server.server_port,
+                    "startedAt": self.server.started_at,
+                },
+            )
+            return
+
+        if route == "/api/terminals":
+            self._send_json(200, {"terminals": list_hc_terminals()})
+            return
+
+        if route == "/api/sessions":
+            agent_f = (qs.get("agent") or ["auto"])[0]
+            cwd_f = (qs.get("cwd") or [""])[0] or None
+            limit = max(1, min(80, _parse_int_param((qs.get("limit") or ["30"])[0], 30)))
+            self._send_json(
+                200,
+                {
+                    "liveTerminals": list_hc_terminals(),
+                    "sessions": list_sessions_json(agent_filter=agent_f, cwd=cwd_f, limit=limit),
+                },
+            )
+            return
+
+        if route == "/api/view":
+            kwargs = self._extract_view_kwargs(qs)
+            try:
+                payload = build_view_payload(**kwargs)
+                if _parse_bool_param((qs.get("meta_only") or [""])[0]):
+                    meta = {
+                        "convId": payload["convId"],
+                        "agent": payload["agent"],
+                        "title": payload["title"],
+                        "mtime": payload["mtime"],
+                        "messageCount": len(payload["messages"]),
+                        "selectedIndex": payload["selectedIndex"],
+                        "liveTerminals": payload["liveTerminals"],
+                        "matchedTerminal": payload["matchedTerminal"],
+                        "loadedAt": payload["loadedAt"],
+                    }
+                    self._send_json(200, meta)
+                else:
+                    self._send_json(200, payload)
+            except AgentViewError as exc:
+                self._send_json(404, {"error": str(exc), "liveTerminals": list_hc_terminals()})
+            except Exception as exc:
+                self._send_json(500, {"error": f"agent-view server error: {exc}"})
+            return
+
+        if route in ("/", "/index.html"):
+            kwargs = self._extract_view_kwargs(qs)
+            try:
+                payload = build_view_payload(**kwargs)
+            except AgentViewError as exc:
+                payload = {
+                    "agent": "agent",
+                    "convId": "empty",
+                    "title": "セッションが見つかりません",
+                    "sourcePath": "",
+                    "cwd": kwargs.get("cwd") or "",
+                    "isSingleDoc": True,
+                    "initialMode": "single",
+                    "selectedIndex": 0,
+                    "messages": [],
+                    "error": str(exc),
+                    "serverMode": True,
+                    "csrfToken": self.server.csrf_token,
+                    "loadedAt": datetime.now().strftime("%H:%M:%S"),
+                    "mtime": 0.0,
+                    "followMode": "latest",
+                    "query": {
+                        "target": kwargs.get("target") or "",
+                        "agent": kwargs.get("agent") or "auto",
+                        "cwd": kwargs.get("cwd") or "",
+                        "terminal": kwargs.get("terminal") or "",
+                        "screen": bool(kwargs.get("screen_only")),
+                        "mode": kwargs.get("mode") or "single",
+                    },
+                    "liveTerminals": list_hc_terminals(),
+                    "matchedTerminal": kwargs.get("terminal") or None,
+                    "matchConfidence": "",
+                }
+            html_bytes = render_html_from_payload(payload).encode("utf-8")
+            self._send_bytes(200, "text/html; charset=utf-8", html_bytes)
+            return
+
+        if route == "/favicon.ico":
+            self._send_bytes(204, "image/x-icon", b"")
+            return
+
+        self._send_json(404, {"error": f"Not found: {route}"})
+
+    def do_POST(self) -> None:
+        parsed = urllib.parse.urlsplit(self.path)
+        route = parsed.path
+
+        if not self._check_csrf():
+            self._send_json(403, {"ok": False, "error": "Invalid or missing CSRF token"})
+            return
+
+        if route == "/api/reply":
+            body = self._read_json_body()
+            if body is None:
+                self._send_json(400, {"ok": False, "error": "Invalid JSON body"})
+                return
+            terminal = str(body.get("terminal") or "").strip()
+            text = str(body.get("text") or "")
+            force = bool(body.get("force", False))
+            if not terminal:
+                self._send_json(400, {"ok": False, "error": "Target terminal is required"})
+                return
+            result = send_hc_reply(terminal=terminal, text=text, force=force)
+            status = 200 if result.get("ok") else (409 if result.get("kind") == "blocked" else 500)
+            self._send_json(status, result)
+            return
+
+        if route == "/api/shutdown":
+            self._send_json(200, {"ok": True, "pid": os.getpid()})
+            threading.Thread(target=self.server.shutdown, daemon=True).start()
+            return
+
+        self._send_json(404, {"ok": False, "error": f"Not found: {route}"})
+
+
+def write_server_state(host: str, port: int, token: str) -> None:
+    DEFAULT_OUT_DIR.mkdir(parents=True, exist_ok=True)
+    state = {
+        "host": host,
+        "port": port,
+        "pid": os.getpid(),
+        "token": token,
+        "version": SERVER_VERSION,
+        "scriptMtime": get_script_mtime(),
+        "startedAt": datetime.now().isoformat(timespec="seconds"),
+    }
+    tmp = SERVER_STATE_PATH.with_suffix(".tmp")
+    tmp.write_text(json.dumps(state, ensure_ascii=False, indent=2), encoding="utf-8")
+    tmp.replace(SERVER_STATE_PATH)
+
+
+def read_server_state() -> dict[str, Any] | None:
+    try:
+        if SERVER_STATE_PATH.is_file():
+            data = json.loads(SERVER_STATE_PATH.read_text(encoding="utf-8"))
+            if isinstance(data, dict):
+                return data
+    except Exception:
+        pass
+    return None
+
+
+def probe_server(host: str, port: int, timeout: float = 0.8) -> dict[str, Any] | None:
+    url = f"http://{host}:{port}/api/health"
+    req = urllib.request.Request(url, method="GET")
+    try:
+        with urllib.request.urlopen(req, timeout=timeout) as resp:
+            if resp.status != 200:
+                return None
+            data = json.loads(resp.read().decode("utf-8"))
+            if isinstance(data, dict) and data.get("app") == "agent-view":
+                return data
+    except Exception:
+        return None
+    return None
+
+
+def stop_running_server(host: str, port: int) -> bool:
+    health = probe_server(host, port, timeout=0.6)
+    state = read_server_state()
+    if not health and not state:
+        return False
+
+    stopped = False
+    token = str(state.get("token") or "") if state else ""
+    if health and token:
+        url = f"http://{host}:{port}/api/shutdown"
+        req = urllib.request.Request(
+            url,
+            data=b"{}",
+            method="POST",
+            headers={
+                "Content-Type": "application/json",
+                "X-Agent-View-Token": token,
+            },
+        )
+        try:
+            with urllib.request.urlopen(req, timeout=1.5):
+                stopped = True
+        except Exception:
+            pass
+
+    if not stopped:
+        pid = (health or {}).get("pid") or (state or {}).get("pid")
+        if isinstance(pid, int) and pid > 0 and pid != os.getpid():
+            try:
+                os.kill(pid, signal.SIGTERM)
+                stopped = True
+            except OSError:
+                pass
+
+    deadline = time.monotonic() + 3.0
+    while time.monotonic() < deadline:
+        if probe_server(host, port, timeout=0.25) is None:
+            try:
+                if SERVER_STATE_PATH.is_file():
+                    SERVER_STATE_PATH.unlink()
+            except OSError:
+                pass
+            return True
+        time.sleep(0.1)
+
+    return stopped
+
+
+def is_port_in_use(host: str, port: int) -> bool:
+    with socket.socket(socket.AF_INET, socket.SOCK_STREAM) as s:
+        s.settimeout(0.3)
+        return s.connect_ex((host, port)) == 0
+
+
+def run_server_forever(host: str, port: int) -> None:
+    try:
+        httpd = AgentViewHTTPServer((host, port), AgentViewRequestHandler)
+    except OSError as exc:
+        raise AgentViewError(f"agent-view: cannot bind http://{host}:{port}: {exc}") from exc
+
+    write_server_state(host, port, httpd.csrf_token)
+
+    def _handle_sig(_signum: int, _frame: Any) -> None:
+        threading.Thread(target=httpd.shutdown, daemon=True).start()
+
+    for sig_name in ("SIGINT", "SIGTERM"):
+        sig = getattr(signal, sig_name, None)
+        if sig is not None:
+            try:
+                signal.signal(sig, _handle_sig)
+            except Exception:
+                pass
+
+    try:
+        httpd.serve_forever(poll_interval=0.4)
+    finally:
+        httpd.server_close()
+        try:
+            st = read_server_state()
+            if st and st.get("pid") == os.getpid() and SERVER_STATE_PATH.is_file():
+                SERVER_STATE_PATH.unlink()
+        except OSError:
+            pass
+
+
+def ensure_server_running(host: str, port: int) -> dict[str, Any]:
+    cur_mtime = get_script_mtime()
+    health = probe_server(host, port, timeout=0.6)
+    if health:
+        same_version = health.get("version") == SERVER_VERSION
+        same_mtime = abs(float(health.get("scriptMtime") or 0) - cur_mtime) < 0.01
+        if same_version and same_mtime:
+            return health
+        # Script was updated; restart background daemon cleanly
+        stop_running_server(host, port)
+
+    if is_port_in_use(host, port):
+        # Something else is listening on this port
+        health = probe_server(host, port, timeout=0.5)
+        if health:
+            return health
+        raise AgentViewError(
+            f"agent-view: port {port} on {host} is already in use by another process. "
+            f"Set AGENT_VIEW_PORT or pass --port <port>."
+        )
+
+    DEFAULT_OUT_DIR.mkdir(parents=True, exist_ok=True)
+    cmd = [
+        sys.executable,
+        str(Path(__file__).resolve()),
+        "--serve-daemon",
+        "--host",
+        host,
+        "--port",
+        str(port),
+    ]
+    spawn_kwargs: dict[str, Any] = {
+        "stdin": subprocess.DEVNULL,
+        "close_fds": True,
+    }
+    if sys.platform == "win32":
+        spawn_kwargs["creationflags"] = (
+            getattr(subprocess, "DETACHED_PROCESS", 0x00000008)
+            | getattr(subprocess, "CREATE_NEW_PROCESS_GROUP", 0x00000200)
+            | getattr(subprocess, "CREATE_NO_WINDOW", 0x08000000)
+        )
+    else:
+        spawn_kwargs["start_new_session"] = True
+
+    with SERVER_LOG_PATH.open("ab") as log_fp:
+        spawn_kwargs["stdout"] = log_fp
+        spawn_kwargs["stderr"] = log_fp
+        subprocess.Popen(cmd, **spawn_kwargs)
+
+    deadline = time.monotonic() + 5.0
+    while time.monotonic() < deadline:
+        health = probe_server(host, port, timeout=0.35)
+        if health:
+            return health
+        time.sleep(0.08)
+
+    raise AgentViewError(
+        f"agent-view: failed to start local server on http://{host}:{port} (see {SERVER_LOG_PATH})"
+    )
+
+
+def build_server_url(host: str, port: int, args: argparse.Namespace) -> str:
+    base = f"http://{host}:{port}/"
+    params: list[tuple[str, str]] = []
+
+    if not args.latest:
+        if args.screen_only:
+            params.append(("screen", "1"))
+        if args.target:
+            tp = Path(args.target).expanduser()
+            if tp.is_file():
+                params.append(("path", str(tp.resolve())))
+            else:
+                params.append(("target", args.target))
+        if args.terminal:
+            params.append(("terminal", args.terminal))
+        if args.agent and normalize_agent_name(args.agent) != "auto":
+            params.append(("agent", normalize_agent_name(args.agent)))
+        if args.cwd:
+            params.append(("cwd", args.cwd))
+
+    if args.all:
+        params.append(("mode", "all"))
+    if args.nth and args.nth != 1:
+        params.append(("nth", str(args.nth)))
+    if args.include_intermediate:
+        params.append(("include_intermediate", "1"))
+
+    if not params:
+        return base
+    return base + "?" + urllib.parse.urlencode(params)
 
 
 def main() -> None:
     configure_stdio()
     parser = argparse.ArgumentParser(
         prog="agent-view",
-        description="Render AI agent Markdown & Mermaid responses as HTML and open in browser.",
+        description="Render AI agent Markdown & Mermaid responses via a live local server and open in browser.",
     )
     parser.add_argument(
         "target",
@@ -1128,12 +2012,17 @@ def main() -> None:
     )
     parser.add_argument(
         "--terminal",
-        help="Herdr terminal address (e.g. t6) for disambiguation and screen fallback",
+        help="Herdr terminal address (e.g. t6) for disambiguation, live reply, and screen fallback",
     )
     parser.add_argument(
         "--screen-only",
         action="store_true",
         help="Render terminal screen via `hc read` instead of searching session logs",
+    )
+    parser.add_argument(
+        "--latest",
+        action="store_true",
+        help="Open the root URL (/) which always reloads the globally latest session",
     )
     parser.add_argument(
         "-a",
@@ -1169,12 +2058,48 @@ def main() -> None:
         "-o",
         "--out",
         type=Path,
-        help=f"Output HTML path (default: {DEFAULT_OUT_DIR / '<agent>-<id>.html'})",
+        help=f"Output static HTML path (implies --static; default dir: {DEFAULT_OUT_DIR})",
+    )
+    parser.add_argument(
+        "--static",
+        action="store_true",
+        help="Write a static HTML file instead of using the live local HTTP server",
+    )
+    parser.add_argument(
+        "--host",
+        default=DEFAULT_HOST,
+        help=f"Local server bind host (default: {DEFAULT_HOST})",
+    )
+    parser.add_argument(
+        "--port",
+        type=int,
+        default=DEFAULT_PORT,
+        help=f"Local server port (default: {DEFAULT_PORT}, env: AGENT_VIEW_PORT)",
+    )
+    parser.add_argument(
+        "--serve",
+        action="store_true",
+        help="Run the live preview HTTP server in the foreground",
+    )
+    parser.add_argument(
+        "--serve-daemon",
+        action="store_true",
+        help=argparse.SUPPRESS,
+    )
+    parser.add_argument(
+        "--stop-server",
+        action="store_true",
+        help="Stop the background preview HTTP server",
+    )
+    parser.add_argument(
+        "--server-status",
+        action="store_true",
+        help="Print background preview server status",
     )
     parser.add_argument(
         "--no-open",
         action="store_true",
-        help="Generate HTML without opening browser",
+        help="Start server / generate HTML without opening browser",
     )
     parser.add_argument(
         "--include-intermediate",
@@ -1194,6 +2119,50 @@ def main() -> None:
 
     args = parser.parse_args()
 
+    try:
+        _run_cli(args)
+    except AgentViewError as exc:
+        sys.exit(str(exc))
+
+
+def _run_cli(args: argparse.Namespace) -> None:
+    if args.serve or args.serve_daemon:
+        if args.serve:
+            print(f"agent-view: serving on http://{args.host}:{args.port}/", flush=True)
+        run_server_forever(args.host, args.port)
+        return
+
+    if args.stop_server:
+        stopped = stop_running_server(args.host, args.port)
+        if args.json_result:
+            print(json.dumps({"stopped": stopped, "host": args.host, "port": args.port}))
+        else:
+            print("Stopped agent-view server." if stopped else "agent-view server is not running.")
+        return
+
+    if args.server_status:
+        health = probe_server(args.host, args.port, timeout=0.6)
+        if args.json_result:
+            print(
+                json.dumps(
+                    {
+                        "running": bool(health),
+                        "url": f"http://{args.host}:{args.port}/",
+                        "health": health,
+                    },
+                    ensure_ascii=False,
+                )
+            )
+        else:
+            if health:
+                print(
+                    f"running http://{args.host}:{args.port}/ "
+                    f"(pid={health.get('pid')}, v{health.get('version')})"
+                )
+            else:
+                print(f"stopped (http://{args.host}:{args.port}/)")
+        return
+
     if args.list_json:
         items = list_sessions_json(agent_filter=args.agent, cwd=args.cwd, limit=args.limit)
         print(json.dumps(items, ensure_ascii=False))
@@ -1210,48 +2179,90 @@ def main() -> None:
             print(f"{it['agent']:<8} {it['id'][:8]:<10} {it['modified']:<17} {mmd:<4} {it['title']}")
         return
 
-    conv = resolve_target(args)
-    if not conv.messages:
-        sys.exit("agent-view: selected session has no text messages")
+    use_static = bool(args.static or args.out or args.target == "-" or args.raw)
 
-    selected_idx = select_target_response_index(
-        conv.messages, nth=args.nth, include_intermediate=args.include_intermediate
-    )
-    if selected_idx < 0:
-        selected_idx = len(conv.messages) - 1
+    if use_static:
+        conv = resolve_target(args)
+        if not conv.messages:
+            raise AgentViewError("agent-view: selected session has no text messages")
 
-    if args.raw:
-        if args.all and not conv.is_single_doc:
-            parts = []
-            for m in conv.messages:
-                label = "User" if m.role == "user" else "Assistant"
-                parts.append(f"## {label}\n\n{m.content}")
-            print("\n\n---\n\n".join(parts))
+        selected_idx = select_target_response_index(
+            conv.messages, nth=args.nth, include_intermediate=args.include_intermediate
+        )
+        if selected_idx < 0:
+            selected_idx = len(conv.messages) - 1
+
+        if args.raw:
+            if args.all and not conv.is_single_doc:
+                parts = []
+                for m in conv.messages:
+                    label = "User" if m.role == "user" else "Assistant"
+                    parts.append(f"## {label}\n\n{m.content}")
+                print("\n\n---\n\n".join(parts))
+            else:
+                print(conv.messages[selected_idx].content)
+            return
+
+        initial_mode = "all" if args.all else "single"
+        html_text = build_html(conv, selected_idx=selected_idx, initial_mode=initial_mode)
+
+        if args.out:
+            out_path = args.out.expanduser().resolve()
+            out_path.parent.mkdir(parents=True, exist_ok=True)
         else:
-            print(conv.messages[selected_idx].content)
+            DEFAULT_OUT_DIR.mkdir(parents=True, exist_ok=True)
+            safe_agent = re.sub(r"[^A-Za-z0-9._-]+", "_", conv.agent)[:16] or "agent"
+            safe_id = re.sub(r"[^A-Za-z0-9._-]+", "_", conv.conv_id)[:40] or "latest"
+            out_path = DEFAULT_OUT_DIR / f"{safe_agent}-{safe_id}.html"
+
+        out_path.write_text(html_text, encoding="utf-8")
+
+        if not args.no_open:
+            open_in_browser(out_path)
+
+        if args.json_result:
+            selected_msg = conv.messages[selected_idx]
+            result = {
+                "htmlPath": str(out_path),
+                "agent": conv.agent,
+                "convId": conv.conv_id,
+                "title": conv.title,
+                "cwd": conv.cwd,
+                "sourcePath": conv.source_path,
+                "messageCount": len(conv.messages),
+                "selectedChars": len(selected_msg.content),
+                "hasMermaid": bool(MERMAID_FENCE_RE.search(selected_msg.content)),
+            }
+            print(json.dumps(result, ensure_ascii=False))
+        else:
+            print(out_path)
         return
 
-    initial_mode = "all" if args.all else "single"
-    html_text = build_html(conv, selected_idx=selected_idx, initial_mode=initial_mode)
+    # Live server mode (default)
+    health = ensure_server_running(args.host, args.port)
+    url = build_server_url(args.host, args.port, args)
 
-    if args.out:
-        out_path = args.out.expanduser().resolve()
-        out_path.parent.mkdir(parents=True, exist_ok=True)
-    else:
-        DEFAULT_OUT_DIR.mkdir(parents=True, exist_ok=True)
-        safe_agent = re.sub(r"[^A-Za-z0-9._-]+", "_", conv.agent)[:16] or "agent"
-        safe_id = re.sub(r"[^A-Za-z0-9._-]+", "_", conv.conv_id)[:40] or "latest"
-        out_path = DEFAULT_OUT_DIR / f"{safe_agent}-{safe_id}.html"
-
-    out_path.write_text(html_text, encoding="utf-8")
-
-    if not args.no_open:
-        open_in_browser(out_path)
-
-    if args.json_result:
-        selected_msg = conv.messages[selected_idx]
-        result = {
-            "htmlPath": str(out_path),
+    # Resolve metadata once so CLI output / Herdr toast shows accurate title & agent
+    info: dict[str, Any] | None = None
+    try:
+        conv = resolve_target_params(
+            target=None if args.latest else args.target,
+            agent="auto" if args.latest else args.agent,
+            cwd=None if args.latest else args.cwd,
+            terminal=None if args.latest else args.terminal,
+            screen_only=False if args.latest else args.screen_only,
+            allow_stdin=False,
+        )
+        selected_idx = select_target_response_index(
+            conv.messages, nth=args.nth, include_intermediate=args.include_intermediate
+        )
+        if selected_idx < 0 and conv.messages:
+            selected_idx = len(conv.messages) - 1
+        selected_msg = conv.messages[selected_idx] if conv.messages else Message("assistant", "")
+        info = {
+            "url": url,
+            "serverPort": args.port,
+            "serverPid": health.get("pid"),
             "agent": conv.agent,
             "convId": conv.conv_id,
             "title": conv.title,
@@ -1261,9 +2272,30 @@ def main() -> None:
             "selectedChars": len(selected_msg.content),
             "hasMermaid": bool(MERMAID_FENCE_RE.search(selected_msg.content)),
         }
-        print(json.dumps(result, ensure_ascii=False))
+    except AgentViewError:
+        if not args.latest:
+            raise
+        info = {
+            "url": url,
+            "serverPort": args.port,
+            "serverPid": health.get("pid"),
+            "agent": "agent",
+            "convId": "",
+            "title": "Latest Session",
+            "cwd": "",
+            "sourcePath": "",
+            "messageCount": 0,
+            "selectedChars": 0,
+            "hasMermaid": False,
+        }
+
+    if not args.no_open:
+        open_target_in_browser(url)
+
+    if args.json_result:
+        print(json.dumps(info, ensure_ascii=False))
     else:
-        print(out_path)
+        print(url)
 
 
 HTML_TEMPLATE = r"""<!DOCTYPE html>
@@ -1295,9 +2327,16 @@ HTML_TEMPLATE = r"""<!DOCTYPE html>
     --badge-bg: #eaeef2;
     --danger: #cf222e;
     --danger-bg: #ffebe9;
+    --success: #1a7f37;
+    --success-bg: rgba(26, 127, 55, 0.12);
+    --warn: #9a6700;
+    --warn-bg: rgba(154, 103, 0, 0.14);
+    --comment-bg: #fff8e6;
+    --comment-border: #e3b341;
     --shadow: 0 1px 3px rgba(31, 35, 40, 0.06);
     --content-max: 840px;
-    --sidebar-w: 270px;
+    --sidebar-w: 280px;
+    --review-w: 370px;
     --header-h: 54px;
     --font-sans: -apple-system, BlinkMacSystemFont, "Segoe UI", "Hiragino Sans", "Hiragino Kaku Gothic ProN", "Yu Gothic UI", "Noto Sans JP", Meiryo, sans-serif;
     --font-mono: ui-monospace, SFMono-Regular, "SF Mono", Menlo, Consolas, "Liberation Mono", "Noto Sans Mono CJK JP", monospace;
@@ -1322,6 +2361,12 @@ HTML_TEMPLATE = r"""<!DOCTYPE html>
     --badge-bg: #21262d;
     --danger: #f85149;
     --danger-bg: rgba(248, 81, 73, 0.12);
+    --success: #3fb950;
+    --success-bg: rgba(63, 185, 80, 0.15);
+    --warn: #d29922;
+    --warn-bg: rgba(210, 153, 34, 0.16);
+    --comment-bg: rgba(210, 153, 34, 0.09);
+    --comment-border: #9e6a03;
     --shadow: 0 1px 4px rgba(0, 0, 0, 0.35);
   }
 
@@ -1772,8 +2817,8 @@ HTML_TEMPLATE = r"""<!DOCTYPE html>
     position: fixed;
     right: 20px;
     bottom: 20px;
-    z-index: 90;
-    padding: 8px 14px;
+    z-index: 95;
+    padding: 9px 15px;
     border-radius: 8px;
     background: var(--text);
     color: var(--surface);
@@ -1782,9 +2827,554 @@ HTML_TEMPLATE = r"""<!DOCTYPE html>
     transform: translateY(6px);
     transition: opacity 0.2s, transform 0.2s;
     pointer-events: none;
+    box-shadow: 0 6px 20px rgba(0, 0, 0, 0.22);
   }
   .toast.show { opacity: 1; transform: translateY(0); }
 
+  /* Live status pill & update banner */
+  .live-pill {
+    display: inline-flex;
+    align-items: center;
+    gap: 5px;
+    font-family: var(--font-mono);
+    font-size: 11px;
+    font-weight: 600;
+    padding: 2px 8px;
+    border-radius: 999px;
+    background: var(--surface-subtle);
+    border: 1px solid var(--border);
+    color: var(--text-muted);
+    flex-shrink: 0;
+  }
+  .status-dot {
+    width: 7px;
+    height: 7px;
+    border-radius: 50%;
+    background: var(--text-muted);
+    flex-shrink: 0;
+  }
+  .status-dot.st-working { background: var(--accent); box-shadow: 0 0 0 3px var(--accent-soft); }
+  .status-dot.st-done, .status-dot.st-idle { background: var(--success); }
+  .status-dot.st-blocked { background: var(--warn); }
+  .status-dot.st-error { background: var(--danger); }
+
+  .update-banner {
+    display: none;
+    align-items: center;
+    justify-content: space-between;
+    gap: 12px;
+    margin-bottom: 14px;
+    padding: 10px 14px;
+    border-radius: 10px;
+    background: var(--accent-soft);
+    border: 1px solid var(--accent);
+    color: var(--text);
+    font-size: 13px;
+  }
+  .update-banner.show { display: flex; }
+
+  .btn-primary {
+    border-color: var(--accent);
+    background: var(--accent);
+    color: #fff;
+  }
+  .btn-primary:hover:not(:disabled) {
+    filter: brightness(1.08);
+    background: var(--accent);
+  }
+  .btn-danger {
+    border-color: var(--danger);
+    color: var(--danger);
+    background: var(--danger-bg);
+  }
+  .btn-sm {
+    padding: 3px 8px;
+    font-size: 11.5px;
+  }
+  .count-pill {
+    display: inline-flex;
+    align-items: center;
+    justify-content: center;
+    min-width: 18px;
+    height: 18px;
+    padding: 0 5px;
+    border-radius: 999px;
+    font-size: 11px;
+    font-weight: 700;
+    background: var(--accent);
+    color: #fff;
+  }
+
+  /* Sidebar Tabs (TOC / Sessions) */
+  .sidebar-tabs {
+    display: flex;
+    gap: 4px;
+    padding: 3px;
+    margin-bottom: 12px;
+    border-radius: 8px;
+    background: var(--surface-subtle);
+    border: 1px solid var(--border-subtle);
+  }
+  .sidebar-tab {
+    flex: 1;
+    border: none;
+    background: transparent;
+    color: var(--text-muted);
+    font: inherit;
+    font-size: 12px;
+    font-weight: 600;
+    padding: 5px 8px;
+    border-radius: 6px;
+    cursor: pointer;
+  }
+  .sidebar-tab.active {
+    background: var(--surface);
+    color: var(--text);
+    box-shadow: 0 1px 2px rgba(0, 0, 0, 0.08);
+  }
+  .sidebar-pane { display: none; }
+  .sidebar-pane.active { display: block; }
+
+  .sess-controls {
+    display: flex;
+    gap: 6px;
+    margin-bottom: 10px;
+  }
+  .sess-filter {
+    flex: 1;
+    min-width: 0;
+    padding: 5px 8px;
+    border: 1px solid var(--border);
+    border-radius: 6px;
+    background: var(--bg);
+    color: var(--text);
+    font: inherit;
+    font-size: 12.5px;
+  }
+  .sess-filter:focus { outline: none; border-color: var(--accent); }
+  .sess-group-title {
+    font-size: 10.5px;
+    font-weight: 700;
+    text-transform: uppercase;
+    letter-spacing: 0.06em;
+    color: var(--text-muted);
+    margin: 12px 4px 6px;
+  }
+  .sess-item {
+    display: block;
+    width: 100%;
+    text-align: left;
+    border: 1px solid transparent;
+    background: transparent;
+    color: var(--text);
+    font: inherit;
+    padding: 7px 8px;
+    border-radius: 7px;
+    cursor: pointer;
+    margin-bottom: 3px;
+  }
+  .sess-item:hover { background: var(--surface-subtle); }
+  .sess-item.active {
+    background: var(--accent-soft);
+    border-color: var(--accent);
+  }
+  .sess-item-top {
+    display: flex;
+    align-items: center;
+    gap: 6px;
+    font-size: 12.5px;
+    font-weight: 600;
+    min-width: 0;
+  }
+  .sess-item-title {
+    flex: 1;
+    overflow: hidden;
+    text-overflow: ellipsis;
+    white-space: nowrap;
+  }
+  .sess-item-sub {
+    font-size: 11px;
+    color: var(--text-muted);
+    overflow: hidden;
+    text-overflow: ellipsis;
+    white-space: nowrap;
+    margin-top: 2px;
+  }
+  .mini-tag {
+    font-family: var(--font-mono);
+    font-size: 10px;
+    font-weight: 700;
+    text-transform: uppercase;
+    padding: 1px 5px;
+    border-radius: 4px;
+    background: var(--badge-bg);
+    color: var(--text-muted);
+    flex-shrink: 0;
+  }
+  .mini-tag.mmd { background: var(--accent-soft); color: var(--accent); }
+
+  /* Response Selector & PR-style Block Commenting */
+  .resp-select {
+    max-width: 340px;
+    padding: 4px 8px;
+    border: 1px solid var(--border);
+    border-radius: 7px;
+    background: var(--surface);
+    color: var(--text);
+    font: inherit;
+    font-size: 12.5px;
+  }
+  .turn-actions {
+    display: inline-flex;
+    align-items: center;
+    gap: 6px;
+  }
+
+  .md-block {
+    position: relative;
+    border-radius: 6px;
+    transition: background 0.12s ease;
+  }
+  .md-block:hover {
+    background: rgba(127, 127, 127, 0.045);
+  }
+  .md-block.has-comments {
+    box-shadow: inset 3px 0 0 var(--comment-border);
+    padding-left: 10px;
+    margin-left: -10px;
+  }
+  .block-comment-btn {
+    position: absolute;
+    left: -28px;
+    top: 3px;
+    width: 22px;
+    height: 22px;
+    border-radius: 6px;
+    border: 1px solid var(--border);
+    background: var(--surface);
+    color: var(--accent);
+    font-size: 14px;
+    font-weight: 700;
+    line-height: 1;
+    display: inline-flex;
+    align-items: center;
+    justify-content: center;
+    cursor: pointer;
+    opacity: 0;
+    transition: opacity 0.12s ease, transform 0.12s ease, background 0.12s ease;
+    z-index: 5;
+    padding: 0;
+  }
+  .md-block:hover > .block-comment-btn,
+  .block-comment-btn:focus {
+    opacity: 1;
+  }
+  .block-comment-btn:hover {
+    background: var(--accent);
+    color: #fff;
+    border-color: var(--accent);
+    transform: scale(1.06);
+  }
+
+  .inline-thread {
+    margin: 8px 0 14px;
+    border: 1px solid var(--comment-border);
+    border-radius: 9px;
+    background: var(--comment-bg);
+    overflow: hidden;
+  }
+  .inline-thread-item {
+    padding: 9px 12px;
+    border-bottom: 1px solid var(--border-subtle);
+    font-size: 13px;
+  }
+  .inline-thread-item:last-child { border-bottom: none; }
+  .inline-thread-head {
+    display: flex;
+    align-items: center;
+    justify-content: space-between;
+    gap: 8px;
+    font-size: 11.5px;
+    color: var(--text-muted);
+    margin-bottom: 4px;
+  }
+  .inline-thread-quote {
+    font-size: 12px;
+    color: var(--text-muted);
+    border-left: 3px solid var(--comment-border);
+    padding: 2px 8px;
+    margin: 0 0 6px;
+    white-space: pre-wrap;
+    word-break: break-word;
+    max-height: 68px;
+    overflow: hidden;
+  }
+  .inline-thread-body {
+    white-space: pre-wrap;
+    word-break: break-word;
+    line-height: 1.55;
+    color: var(--text);
+  }
+
+  .inline-composer {
+    margin: 10px 0 16px;
+    padding: 12px;
+    border: 1px solid var(--accent);
+    border-radius: 10px;
+    background: var(--surface);
+    box-shadow: 0 4px 16px rgba(0, 0, 0, 0.10);
+  }
+  .inline-composer-quote {
+    font-size: 12px;
+    color: var(--text-muted);
+    background: var(--surface-subtle);
+    border-left: 3px solid var(--accent);
+    padding: 5px 9px;
+    border-radius: 0 5px 5px 0;
+    margin-bottom: 8px;
+    white-space: pre-wrap;
+    max-height: 90px;
+    overflow-y: auto;
+  }
+  .inline-composer textarea,
+  .review-textarea {
+    width: 100%;
+    min-height: 76px;
+    resize: vertical;
+    padding: 8px 10px;
+    border: 1px solid var(--border);
+    border-radius: 7px;
+    background: var(--bg);
+    color: var(--text);
+    font-family: var(--font-sans);
+    font-size: 13.5px;
+    line-height: 1.55;
+  }
+  .inline-composer textarea:focus,
+  .review-textarea:focus {
+    outline: none;
+    border-color: var(--accent);
+    box-shadow: 0 0 0 3px var(--accent-soft);
+  }
+  .inline-composer-foot {
+    display: flex;
+    align-items: center;
+    justify-content: space-between;
+    gap: 8px;
+    margin-top: 8px;
+    font-size: 11.5px;
+    color: var(--text-muted);
+  }
+
+  /* Floating Text-Selection Popover */
+  .sel-popover {
+    position: fixed;
+    z-index: 70;
+    display: none;
+    align-items: center;
+    gap: 4px;
+    padding: 4px;
+    border-radius: 9px;
+    background: var(--surface);
+    border: 1px solid var(--border);
+    box-shadow: 0 8px 24px rgba(0, 0, 0, 0.18);
+  }
+  .sel-popover.show { display: inline-flex; }
+  .sel-popover button {
+    border: none;
+    background: transparent;
+    color: var(--text);
+    font: inherit;
+    font-size: 12px;
+    font-weight: 600;
+    padding: 5px 9px;
+    border-radius: 6px;
+    cursor: pointer;
+    white-space: nowrap;
+  }
+  .sel-popover button:hover { background: var(--accent-soft); color: var(--accent); }
+
+  /* Right-Side Review & Reply Panel */
+  .review-panel {
+    position: sticky;
+    top: var(--header-h);
+    height: calc(100vh - var(--header-h));
+    width: var(--review-w);
+    flex-shrink: 0;
+    display: flex;
+    flex-direction: column;
+    background: var(--surface);
+    border-left: 1px solid var(--border);
+    transition: margin-right 0.2s ease;
+  }
+  body.review-hidden .review-panel {
+    margin-right: calc(var(--review-w) * -1);
+  }
+  .review-head {
+    display: flex;
+    align-items: center;
+    justify-content: space-between;
+    gap: 8px;
+    padding: 12px 14px;
+    border-bottom: 1px solid var(--border-subtle);
+  }
+  .review-head-title {
+    font-size: 13.5px;
+    font-weight: 700;
+    display: flex;
+    align-items: center;
+    gap: 7px;
+  }
+  .review-target-box {
+    padding: 10px 14px;
+    border-bottom: 1px solid var(--border-subtle);
+    background: var(--surface-subtle);
+  }
+  .review-target-row {
+    display: flex;
+    align-items: center;
+    gap: 6px;
+  }
+  .review-target-label {
+    display: flex;
+    align-items: center;
+    justify-content: space-between;
+    font-size: 11px;
+    font-weight: 700;
+    color: var(--text-muted);
+    margin-bottom: 5px;
+  }
+  .term-select {
+    flex: 1;
+    min-width: 0;
+    padding: 5px 8px;
+    border: 1px solid var(--border);
+    border-radius: 6px;
+    background: var(--surface);
+    color: var(--text);
+    font: inherit;
+    font-size: 12px;
+  }
+  .match-badge {
+    font-size: 10.5px;
+    font-weight: 600;
+    padding: 1px 6px;
+    border-radius: 999px;
+    background: var(--success-bg);
+    color: var(--success);
+  }
+  .review-comments-list {
+    flex: 1;
+    overflow-y: auto;
+    padding: 12px 14px;
+    display: flex;
+    flex-direction: column;
+    gap: 10px;
+  }
+  .review-empty {
+    padding: 16px 12px;
+    border: 1px dashed var(--border);
+    border-radius: 9px;
+    text-align: center;
+    font-size: 12.5px;
+    color: var(--text-muted);
+    line-height: 1.65;
+  }
+  .review-card {
+    border: 1px solid var(--border);
+    border-radius: 9px;
+    padding: 9px 11px;
+    background: var(--bg);
+    font-size: 12.5px;
+  }
+  .review-card-head {
+    display: flex;
+    align-items: center;
+    justify-content: space-between;
+    gap: 6px;
+    margin-bottom: 5px;
+    font-size: 11px;
+    color: var(--text-muted);
+  }
+  .review-card-quote {
+    border-left: 3px solid var(--comment-border);
+    padding: 2px 7px;
+    margin: 0 0 6px;
+    color: var(--text-muted);
+    font-size: 11.5px;
+    white-space: pre-wrap;
+    word-break: break-word;
+    max-height: 60px;
+    overflow: hidden;
+  }
+  .review-card-body {
+    white-space: pre-wrap;
+    word-break: break-word;
+    color: var(--text);
+    line-height: 1.5;
+  }
+  .review-footer {
+    border-top: 1px solid var(--border);
+    padding: 12px 14px;
+    background: var(--surface);
+    display: flex;
+    flex-direction: column;
+    gap: 8px;
+  }
+  .review-preview details {
+    font-size: 12px;
+    color: var(--text-muted);
+  }
+  .review-preview summary { cursor: pointer; user-select: none; }
+  .review-preview pre {
+    margin: 6px 0 0;
+    padding: 8px;
+    border-radius: 6px;
+    border: 1px solid var(--border-subtle);
+    background: var(--bg);
+    font-family: var(--font-mono);
+    font-size: 11.5px;
+    line-height: 1.5;
+    max-height: 140px;
+    overflow: auto;
+    white-space: pre-wrap;
+    word-break: break-word;
+    color: var(--text);
+  }
+  .review-error {
+    display: none;
+    padding: 8px 10px;
+    border-radius: 7px;
+    background: var(--danger-bg);
+    color: var(--danger);
+    font-size: 12px;
+    line-height: 1.45;
+  }
+  .review-error.show { display: block; }
+  .review-actions {
+    display: flex;
+    align-items: center;
+    gap: 6px;
+  }
+  .review-actions .btn-primary { flex: 1; justify-content: center; }
+
+  .error-card {
+    padding: 26px;
+    border-radius: 12px;
+    border: 1px solid var(--border);
+    background: var(--surface);
+    text-align: center;
+    color: var(--text-muted);
+  }
+
+  @media (max-width: 1180px) {
+    .review-panel {
+      position: fixed;
+      right: 0;
+      z-index: 45;
+      box-shadow: -4px 0 22px rgba(0, 0, 0, 0.2);
+    }
+  }
   @media (max-width: 1024px) {
     .sidebar {
       position: fixed;
@@ -1795,9 +3385,11 @@ HTML_TEMPLATE = r"""<!DOCTYPE html>
     .doc-card { padding: 22px 20px; }
     .main { padding: 18px 14px 56px; }
     .doc-meta { display: none; }
+    .block-comment-btn { left: -20px; }
   }
   @media print {
-    .topbar, .sidebar, .single-nav, .code-copy, .toast, .cwd-bar { display: none !important; }
+    .topbar, .sidebar, .review-panel, .sel-popover, .block-comment-btn,
+    .inline-composer, .update-banner, .single-nav, .code-copy, .toast, .cwd-bar { display: none !important; }
     body { background: #fff; color: #000; }
     .main { padding: 0; }
     .container { max-width: 100%; }
@@ -1808,12 +3400,15 @@ HTML_TEMPLATE = r"""<!DOCTYPE html>
 <body>
 <header class="topbar">
   <div class="topbar-left">
-    <button id="btn-toc" class="btn" title="目次の表示切替 (m)">☰ 目次</button>
+    <button id="btn-toc" class="btn" title="サイドバー切替 (m)">☰</button>
     <span id="agent-pill" class="agent-pill"></span>
+    <span id="live-pill" class="live-pill" style="display:none;"></span>
     <div id="doc-title" class="doc-title"></div>
     <div id="doc-meta" class="doc-meta"></div>
   </div>
   <div class="topbar-actions">
+    <button id="btn-latest" class="btn" style="display:none;" title="全エージェントの最新セッションへ移動">最新へ</button>
+    <button id="btn-reload" class="btn" style="display:none;" title="最新データを再読み込み (u / F5)">↻ 更新</button>
     <div id="mode-seg" class="seg" style="display:none;">
       <button id="mode-single" type="button">最新</button>
       <button id="mode-all" type="button">会話全体</button>
@@ -1822,17 +3417,84 @@ HTML_TEMPLATE = r"""<!DOCTYPE html>
     <button id="btn-raw" class="btn" title="元の Markdown を表示 (r)">Raw</button>
     <button id="btn-copy" class="btn" title="Markdown をコピー">コピー</button>
     <button id="btn-theme" class="btn" title="ライト/ダーク切替 (t)">◐</button>
+    <button id="btn-review" class="btn" title="コメント・返信パネル切替 (c)">💬 返信 <span id="review-count" class="count-pill" style="display:none;">0</span></button>
   </div>
 </header>
 
 <div class="layout">
   <aside class="sidebar">
-    <div class="toc-heading">Contents</div>
-    <ul id="toc-list" class="toc-list"></ul>
+    <div id="sidebar-tabs" class="sidebar-tabs">
+      <button id="tab-toc" class="sidebar-tab active" type="button">目次</button>
+      <button id="tab-sessions" class="sidebar-tab" type="button">セッション</button>
+    </div>
+    <div id="pane-toc" class="sidebar-pane active">
+      <ul id="toc-list" class="toc-list"></ul>
+    </div>
+    <div id="pane-sessions" class="sidebar-pane">
+      <div class="sess-controls">
+        <input id="sess-filter" class="sess-filter" type="search" placeholder="セッション絞り込み…">
+        <button id="sess-refresh" class="btn btn-sm" type="button" title="セッション一覧を更新">↻</button>
+      </div>
+      <div id="sessions-list"></div>
+    </div>
   </aside>
+
   <main class="main">
+    <div class="container">
+      <div id="update-banner" class="update-banner">
+        <span id="update-banner-text">新しい応答があります</span>
+        <button id="btn-apply-update" class="btn btn-primary btn-sm" type="button">最新を読み込む</button>
+      </div>
+    </div>
     <div id="content-root" class="container"></div>
   </main>
+
+  <aside id="review-panel" class="review-panel">
+    <div class="review-head">
+      <div class="review-head-title">
+        <span>💬 レビュー &amp; 返信</span>
+        <span id="panel-count" class="badge">0件</span>
+      </div>
+      <div class="bar-actions">
+        <button id="btn-clear-comments" class="btn btn-sm" type="button" style="display:none;">クリア</button>
+        <button id="btn-close-review" class="btn btn-sm" type="button" title="閉じる">×</button>
+      </div>
+    </div>
+
+    <div id="review-target-box" class="review-target-box">
+      <div class="review-target-label">
+        <span>送信先ターミナル (hc send)</span>
+        <span id="match-badge" class="match-badge" style="display:none;">自動一致</span>
+      </div>
+      <div class="review-target-row">
+        <select id="term-select" class="term-select"></select>
+        <button id="btn-refresh-terms" class="btn btn-sm" type="button" title="稼働中ターミナルを更新">↻</button>
+      </div>
+    </div>
+
+    <div id="review-comments-list" class="review-comments-list"></div>
+
+    <div class="review-footer">
+      <textarea id="overall-comment" class="review-textarea" placeholder="全体コメント または 単発の返信を入力… (Ctrl+Enter で送信)"></textarea>
+      <div id="review-preview" class="review-preview" style="display:none;">
+        <details>
+          <summary>送信テキストをプレビュー</summary>
+          <pre id="review-preview-pre"></pre>
+        </details>
+      </div>
+      <div id="review-error" class="review-error"></div>
+      <div class="review-actions">
+        <button id="btn-send-reply" class="btn btn-primary" type="button">送信 (Ctrl+Enter)</button>
+        <button id="btn-force-reply" class="btn btn-danger" type="button" style="display:none;">強制送信</button>
+        <button id="btn-copy-reply" class="btn" type="button" title="返信テキストをコピー">コピー</button>
+      </div>
+    </div>
+  </aside>
+</div>
+
+<div id="sel-popover" class="sel-popover">
+  <button id="sel-add-comment" type="button">💬 コメント追加</button>
+  <button id="sel-quote-reply" type="button">❝ 引用</button>
 </div>
 
 <div id="mermaid-modal" class="modal-backdrop">
@@ -1861,10 +3523,12 @@ HTML_TEMPLATE = r"""<!DOCTYPE html>
 <script src="https://cdn.jsdelivr.net/npm/katex@0.16/dist/contrib/auto-render.min.js"></script>
 <script>
 (function () {
-  const data = JSON.parse(document.getElementById("agent-data").textContent);
+  let data = JSON.parse(document.getElementById("agent-data").textContent);
+
   const root = document.getElementById("content-root");
   const tocList = document.getElementById("toc-list");
   const agentPill = document.getElementById("agent-pill");
+  const livePill = document.getElementById("live-pill");
   const titleEl = document.getElementById("doc-title");
   const metaEl = document.getElementById("doc-meta");
   const modeSeg = document.getElementById("mode-seg");
@@ -1875,32 +3539,137 @@ HTML_TEMPLATE = r"""<!DOCTYPE html>
   const btnRaw = document.getElementById("btn-raw");
   const btnCopy = document.getElementById("btn-copy");
   const btnTheme = document.getElementById("btn-theme");
+  const btnReload = document.getElementById("btn-reload");
+  const btnLatest = document.getElementById("btn-latest");
+  const btnReview = document.getElementById("btn-review");
+  const reviewCountEl = document.getElementById("review-count");
+  const panelCountEl = document.getElementById("panel-count");
+  const btnClearComments = document.getElementById("btn-clear-comments");
+  const btnCloseReview = document.getElementById("btn-close-review");
+  const reviewTargetBox = document.getElementById("review-target-box");
+  const matchBadgeEl = document.getElementById("match-badge");
+  const termSelectEl = document.getElementById("term-select");
+  const btnRefreshTerms = document.getElementById("btn-refresh-terms");
+  const reviewCommentsListEl = document.getElementById("review-comments-list");
+  const overallCommentEl = document.getElementById("overall-comment");
+  const reviewPreviewEl = document.getElementById("review-preview");
+  const reviewPreviewPreEl = document.getElementById("review-preview-pre");
+  const reviewErrorEl = document.getElementById("review-error");
+  const btnSendReply = document.getElementById("btn-send-reply");
+  const btnForceReply = document.getElementById("btn-force-reply");
+  const btnCopyReply = document.getElementById("btn-copy-reply");
+  const sidebarTabs = document.getElementById("sidebar-tabs");
+  const tabToc = document.getElementById("tab-toc");
+  const tabSessions = document.getElementById("tab-sessions");
+  const paneToc = document.getElementById("pane-toc");
+  const paneSessions = document.getElementById("pane-sessions");
+  const sessFilterEl = document.getElementById("sess-filter");
+  const sessRefreshBtn = document.getElementById("sess-refresh");
+  const sessionsListEl = document.getElementById("sessions-list");
+  const updateBannerEl = document.getElementById("update-banner");
+  const updateBannerTextEl = document.getElementById("update-banner-text");
+  const btnApplyUpdate = document.getElementById("btn-apply-update");
+  const selPopoverEl = document.getElementById("sel-popover");
+  const selAddCommentBtn = document.getElementById("sel-add-comment");
+  const selQuoteReplyBtn = document.getElementById("sel-quote-reply");
   const toastEl = document.getElementById("toast");
   const modal = document.getElementById("mermaid-modal");
   const modalBody = document.getElementById("modal-body");
 
   let modalZoom = 1;
   let mermaidSeq = 0;
+  let assistantIndices = [];
+  let sessionsCache = null;
+  let pendingSelection = null;
+  let activeComposer = null; // { msgIdx, blockIdx, heading, quote, editId }
+  let postSendTimer = null;
+  let postSendPolls = 0;
+  let sendingReply = false;
 
-  const assistantIndices = data.messages
-    .map((m, i) => (m.role === "assistant" ? i : -1))
-    .filter((i) => i >= 0);
-
-  let state = {
+  const state = {
     mode: data.initialMode || "single",
-    selectedIdx: data.selectedIndex >= 0 ? data.selectedIndex : data.messages.length - 1,
+    selectedIdx: 0,
     raw: false,
     wide: localStorage.getItem("agent-view-wide") === "1",
-    theme: localStorage.getItem("agent-view-theme") ||
-      (window.matchMedia && window.matchMedia("(prefers-color-scheme: dark)").matches ? "dark" : "light"),
+    theme:
+      localStorage.getItem("agent-view-theme") ||
+      (window.matchMedia && window.matchMedia("(prefers-color-scheme: dark)").matches
+        ? "dark"
+        : "light"),
     tocHidden: window.innerWidth < 1024,
+    sidebarTab: "toc",
+    reviewHidden:
+      localStorage.getItem("agent-view-review-open") === "1"
+        ? false
+        : window.innerWidth < 1360,
+    selectedTerminal: "",
+    terminalManuallyPicked: false,
+    comments: [],
   };
+
+  function recomputeIndices(preserveSelection) {
+    const prevIdx = state.selectedIdx;
+    assistantIndices = (data.messages || [])
+      .map((m, i) => (m.role === "assistant" ? i : -1))
+      .filter((i) => i >= 0);
+    if (
+      preserveSelection &&
+      prevIdx >= 0 &&
+      prevIdx < (data.messages || []).length &&
+      data.messages[prevIdx]
+    ) {
+      state.selectedIdx = prevIdx;
+    } else if (data.selectedIndex >= 0 && data.selectedIndex < (data.messages || []).length) {
+      state.selectedIdx = data.selectedIndex;
+    } else {
+      state.selectedIdx = Math.max(0, (data.messages || []).length - 1);
+    }
+  }
+
+  function commentsStorageKey() {
+    return "agent-view-comments-v1:" + (data.convId || "default");
+  }
+
+  function loadCommentsForCurrentConv() {
+    try {
+      const raw = sessionStorage.getItem(commentsStorageKey());
+      const parsed = raw ? JSON.parse(raw) : [];
+      state.comments = Array.isArray(parsed) ? parsed : [];
+    } catch (_) {
+      state.comments = [];
+    }
+  }
+
+  function saveCommentsForCurrentConv() {
+    try {
+      sessionStorage.setItem(commentsStorageKey(), JSON.stringify(state.comments));
+    } catch (_) {}
+  }
+
+  function getResponseLabel(msgIdx) {
+    if (data.isSingleDoc) return data.title || "Document";
+    const pos = assistantIndices.indexOf(msgIdx);
+    if (pos >= 0) {
+      const m = data.messages[msgIdx];
+      return "Assistant #" + (pos + 1) + (m && m.isIntermediate ? " (途中)" : "");
+    }
+    return "Message #" + (msgIdx + 1);
+  }
+
+  function firstLineSnippet(text, maxLen) {
+    const lines = String(text || "").split(/\r?\n/);
+    for (const ln of lines) {
+      const s = ln.replace(/^[#>*`\-\s]+/, "").trim();
+      if (s) return s.length > maxLen ? s.slice(0, maxLen) + "…" : s;
+    }
+    return "(空)";
+  }
 
   function showToast(msg) {
     toastEl.textContent = msg;
     toastEl.classList.add("show");
     clearTimeout(showToast._t);
-    showToast._t = setTimeout(() => toastEl.classList.remove("show"), 1800);
+    showToast._t = setTimeout(() => toastEl.classList.remove("show"), 2200);
   }
 
   function applyTheme() {
@@ -1921,10 +3690,33 @@ HTML_TEMPLATE = r"""<!DOCTYPE html>
     document.body.classList.toggle("toc-hidden", state.tocHidden);
     btnToc.classList.toggle("active", !state.tocHidden);
     btnRaw.classList.toggle("active", state.raw);
+    document.body.classList.toggle("review-hidden", state.reviewHidden);
+    btnReview.classList.toggle("active", !state.reviewHidden);
+  }
+
+  function setReviewOpen(open) {
+    state.reviewHidden = !open;
+    localStorage.setItem("agent-view-review-open", open ? "1" : "0");
+    applyLayoutPrefs();
+  }
+
+  function setSidebarTab(tab) {
+    state.sidebarTab = tab;
+    tabToc.classList.toggle("active", tab === "toc");
+    tabSessions.classList.toggle("active", tab === "sessions");
+    paneToc.classList.toggle("active", tab === "toc");
+    paneSessions.classList.toggle("active", tab === "sessions");
+    if (tab === "sessions" && data.serverMode) {
+      if (state.tocHidden) {
+        state.tocHidden = false;
+        applyLayoutPrefs();
+      }
+      if (!sessionsCache) fetchSessionsList();
+    }
   }
 
   function escapeHtml(s) {
-    return s
+    return String(s)
       .replace(/&/g, "&amp;")
       .replace(/</g, "&lt;")
       .replace(/>/g, "&gt;")
@@ -1952,6 +3744,11 @@ HTML_TEMPLATE = r"""<!DOCTYPE html>
     modalBody.innerHTML = "";
   }
 
+  function hideSelPopover() {
+    selPopoverEl.classList.remove("show");
+    pendingSelection = null;
+  }
+
   function renderMarkdownToHtml(md) {
     if (typeof window.marked === "undefined") {
       return '<pre class="raw-pre">' + escapeHtml(md) + "</pre>";
@@ -1959,9 +3756,7 @@ HTML_TEMPLATE = r"""<!DOCTYPE html>
     marked.setOptions({ gfm: true, breaks: false });
     const rawHtml = marked.parse(md);
     if (typeof window.DOMPurify !== "undefined") {
-      return DOMPurify.sanitize(rawHtml, {
-        ADD_ATTR: ["target", "rel"],
-      });
+      return DOMPurify.sanitize(rawHtml, { ADD_ATTR: ["target", "rel"] });
     }
     return rawHtml;
   }
@@ -2104,12 +3899,750 @@ HTML_TEMPLATE = r"""<!DOCTYPE html>
     }
   }
 
+  function extractBlockQuote(blockEl) {
+    if (blockEl.classList.contains("mermaid-card")) {
+      const src = blockEl.querySelector(".mermaid-source");
+      const first = firstLineSnippet(src ? src.textContent : "", 120);
+      return "[Mermaid図] " + first;
+    }
+    if (blockEl.classList.contains("code-wrap")) {
+      const lang = (blockEl.querySelector(".code-bar span") || {}).textContent || "code";
+      const codeEl = blockEl.querySelector("pre code");
+      const raw = (codeEl ? codeEl.textContent : "").trim();
+      const lines = raw.split(/\r?\n/).slice(0, 5).join("\n");
+      const suffix = raw.split(/\r?\n/).length > 5 ? "\n…" : "";
+      return "```" + lang + "\n" + lines + suffix + "\n```";
+    }
+    const clone = blockEl.cloneNode(true);
+    clone.querySelectorAll(".block-comment-btn").forEach((n) => n.remove());
+    const txt = (clone.innerText || clone.textContent || "").trim().replace(/\n{3,}/g, "\n\n");
+    return txt.length > 280 ? txt.slice(0, 280) + "…" : txt;
+  }
+
+  function attachCommentableBlocks(mdBody, msgIdx) {
+    let lastHeading = "";
+    const children = Array.from(mdBody.children);
+    children.forEach((child, bIdx) => {
+      if (child.tagName === "HR") return;
+      if (/^H[1-4]$/.test(child.tagName)) {
+        lastHeading = child.textContent.trim();
+      }
+      child.classList.add("md-block");
+      child.dataset.msgIdx = String(msgIdx);
+      child.dataset.blockIdx = String(bIdx);
+      child.dataset.heading = lastHeading;
+
+      const btn = document.createElement("button");
+      btn.type = "button";
+      btn.className = "block-comment-btn";
+      btn.textContent = "+";
+      btn.title = "この箇所にコメントを追加";
+      btn.addEventListener("click", (e) => {
+        e.stopPropagation();
+        const quote = extractBlockQuote(child);
+        openInlineComposer({
+          msgIdx,
+          blockIdx: bIdx,
+          heading: lastHeading,
+          quote,
+          editId: null,
+        });
+      });
+      child.insertBefore(btn, child.firstChild);
+    });
+  }
+
+  function openInlineComposer(spec) {
+    activeComposer = spec;
+    hideSelPopover();
+    refreshInlineAnnotations();
+    const ta = root.querySelector(".inline-composer textarea");
+    if (ta) {
+      ta.focus();
+      ta.scrollIntoView({ behavior: "smooth", block: "center" });
+    }
+  }
+
+  function closeInlineComposer() {
+    activeComposer = null;
+    refreshInlineAnnotations();
+  }
+
+  function upsertComment(spec, bodyText, quoteText) {
+    const cleanBody = (bodyText || "").trim();
+    if (!cleanBody) return;
+    const cleanQuote = (quoteText || "").trim();
+    if (spec.editId) {
+      const existing = state.comments.find((c) => c.id === spec.editId);
+      if (existing) {
+        existing.comment = cleanBody;
+        existing.quote = cleanQuote;
+      }
+    } else {
+      state.comments.push({
+        id: "c-" + Date.now() + "-" + Math.random().toString(36).slice(2, 6),
+        msgIdx: spec.msgIdx,
+        respLabel: getResponseLabel(spec.msgIdx),
+        blockIdx: spec.blockIdx,
+        heading: spec.heading || "",
+        quote: cleanQuote,
+        comment: cleanBody,
+        createdAt: new Date().toLocaleTimeString("ja-JP", { hour12: false }),
+      });
+    }
+    saveCommentsForCurrentConv();
+    activeComposer = null;
+    if (state.reviewHidden) setReviewOpen(true);
+    refreshInlineAnnotations();
+    renderReviewPanel();
+    showToast(spec.editId ? "コメントを更新しました" : "コメントを追加しました");
+  }
+
+  function deleteComment(id) {
+    state.comments = state.comments.filter((c) => c.id !== id);
+    saveCommentsForCurrentConv();
+    refreshInlineAnnotations();
+    renderReviewPanel();
+  }
+
+  function buildInlineComposerEl(spec) {
+    const existing = spec.editId ? state.comments.find((c) => c.id === spec.editId) : null;
+    const quoteVal = existing ? existing.quote : (spec.quote || "");
+    const bodyVal = existing ? existing.comment : "";
+
+    const box = document.createElement("div");
+    box.className = "inline-composer";
+
+    const head = document.createElement("div");
+    head.className = "inline-thread-head";
+    head.innerHTML =
+      "<strong>" +
+      escapeHtml(getResponseLabel(spec.msgIdx) + (spec.heading ? " / " + spec.heading : "")) +
+      "</strong><span>" +
+      (spec.editId ? "コメント編集" : "インラインコメント") +
+      "</span>";
+    box.appendChild(head);
+
+    if (quoteVal) {
+      const q = document.createElement("div");
+      q.className = "inline-composer-quote";
+      q.textContent = quoteVal;
+      box.appendChild(q);
+    }
+
+    const ta = document.createElement("textarea");
+    ta.placeholder = "この箇所へのコメントを入力… (Ctrl+Enter で追加 / Esc で閉じる)";
+    ta.value = bodyVal;
+    ta.addEventListener("keydown", (e) => {
+      if (e.key === "Escape") {
+        e.preventDefault();
+        closeInlineComposer();
+      } else if (e.key === "Enter" && (e.ctrlKey || e.metaKey)) {
+        e.preventDefault();
+        upsertComment(spec, ta.value, quoteVal);
+      }
+    });
+    box.appendChild(ta);
+
+    const foot = document.createElement("div");
+    foot.className = "inline-composer-foot";
+    const hint = document.createElement("span");
+    hint.textContent = "Ctrl+Enter で追加（複数箇所溜めて最後にまとめて返信できます）";
+    const acts = document.createElement("div");
+    acts.className = "bar-actions";
+
+    const cancelBtn = document.createElement("button");
+    cancelBtn.type = "button";
+    cancelBtn.className = "btn btn-sm";
+    cancelBtn.textContent = "キャンセル";
+    cancelBtn.addEventListener("click", closeInlineComposer);
+
+    const addBtn = document.createElement("button");
+    addBtn.type = "button";
+    addBtn.className = "btn btn-primary btn-sm";
+    addBtn.textContent = spec.editId ? "更新" : "コメント追加";
+    addBtn.addEventListener("click", () => upsertComment(spec, ta.value, quoteVal));
+
+    acts.appendChild(cancelBtn);
+    acts.appendChild(addBtn);
+    foot.appendChild(hint);
+    foot.appendChild(acts);
+    box.appendChild(foot);
+    return box;
+  }
+
+  function refreshInlineAnnotations() {
+    root.querySelectorAll(".inline-thread, .inline-composer").forEach((n) => n.remove());
+    root.querySelectorAll(".md-block.has-comments").forEach((n) => n.classList.remove("has-comments"));
+
+    // Update per-turn comment badges in full conversation mode
+    root.querySelectorAll(".turn-comment-count").forEach((el) => {
+      const idx = Number(el.dataset.msgIdx);
+      const count = state.comments.filter((c) => c.msgIdx === idx).length;
+      el.textContent = count > 0 ? count + "件" : "";
+      el.style.display = count > 0 ? "inline-block" : "none";
+    });
+
+    // Group comments by (msgIdx, blockIdx)
+    const grouped = new Map();
+    for (const c of state.comments) {
+      const key = c.msgIdx + ":" + c.blockIdx;
+      if (!grouped.has(key)) grouped.set(key, []);
+      grouped.get(key).push(c);
+    }
+
+    const insertAfterAnchor = (msgIdx, blockIdx, node) => {
+      const block =
+        blockIdx >= 0
+          ? root.querySelector('.md-block[data-msg-idx="' + msgIdx + '"][data-block-idx="' + blockIdx + '"]')
+          : null;
+      if (block && block.parentNode) {
+        block.classList.add("has-comments");
+        block.parentNode.insertBefore(node, block.nextSibling);
+        return true;
+      }
+      const card = root.querySelector('.doc-card[data-msg-idx="' + msgIdx + '"]');
+      if (card) {
+        const hdr = card.querySelector(".turn-header");
+        if (hdr && hdr.nextSibling) {
+          card.insertBefore(node, hdr.nextSibling);
+        } else {
+          card.insertBefore(node, card.firstChild);
+        }
+        return true;
+      }
+      return false;
+    };
+
+    grouped.forEach((items, key) => {
+      const [mStr, bStr] = key.split(":");
+      const msgIdx = Number(mStr);
+      const blockIdx = Number(bStr);
+
+      const thread = document.createElement("div");
+      thread.className = "inline-thread";
+      items.forEach((c) => {
+        const item = document.createElement("div");
+        item.className = "inline-thread-item";
+
+        const head = document.createElement("div");
+        head.className = "inline-thread-head";
+        const left = document.createElement("span");
+        left.textContent = "💬 " + (c.heading ? c.heading + " · " : "") + (c.createdAt || "");
+        const right = document.createElement("div");
+        right.className = "bar-actions";
+
+        const editBtn = document.createElement("button");
+        editBtn.type = "button";
+        editBtn.className = "code-copy";
+        editBtn.textContent = "編集";
+        editBtn.addEventListener("click", () => {
+          openInlineComposer({
+            msgIdx: c.msgIdx,
+            blockIdx: c.blockIdx,
+            heading: c.heading,
+            quote: c.quote,
+            editId: c.id,
+          });
+        });
+
+        const delBtn = document.createElement("button");
+        delBtn.type = "button";
+        delBtn.className = "code-copy";
+        delBtn.textContent = "削除";
+        delBtn.addEventListener("click", () => deleteComment(c.id));
+
+        right.appendChild(editBtn);
+        right.appendChild(delBtn);
+        head.appendChild(left);
+        head.appendChild(right);
+        item.appendChild(head);
+
+        if (c.quote) {
+          const q = document.createElement("div");
+          q.className = "inline-thread-quote";
+          q.textContent = c.quote;
+          item.appendChild(q);
+        }
+        const body = document.createElement("div");
+        body.className = "inline-thread-body";
+        body.textContent = c.comment;
+        item.appendChild(body);
+        thread.appendChild(item);
+      });
+
+      insertAfterAnchor(msgIdx, blockIdx, thread);
+    });
+
+    if (activeComposer) {
+      const compEl = buildInlineComposerEl(activeComposer);
+      insertAfterAnchor(activeComposer.msgIdx, activeComposer.blockIdx, compEl);
+    }
+  }
+
+  function buildReplyPayloadText() {
+    const overall = (overallCommentEl.value || "").trim();
+    const comments = state.comments;
+    if (!comments.length) return overall;
+
+    const parts = [];
+    if (overall) parts.push(overall);
+
+    const lines = [];
+    if (comments.length > 1 || overall) {
+      lines.push("以下の箇所についてコメントします:");
+      lines.push("");
+    }
+    comments.forEach((c, idx) => {
+      const locParts = [];
+      if (!data.isSingleDoc && c.respLabel) locParts.push(c.respLabel);
+      if (c.heading) locParts.push(c.heading);
+      const locStr = locParts.length ? " (" + locParts.join(" / ") + ")" : "";
+      if (comments.length > 1) {
+        lines.push(idx + 1 + "." + locStr);
+      } else if (locStr) {
+        lines.push("[" + locParts.join(" / ") + "]");
+      }
+      if (c.quote) {
+        c.quote.split(/\r?\n/).forEach((ql) => lines.push("> " + ql));
+      }
+      lines.push(c.comment);
+      lines.push("");
+    });
+
+    parts.push(lines.join("\n").trim());
+    return parts.join("\n\n").trim();
+  }
+
+  function renderTerminalSelector() {
+    const terms = data.liveTerminals || [];
+    if (!data.serverMode) {
+      reviewTargetBox.style.display = "none";
+      btnSendReply.style.display = "none";
+      livePill.style.display = "none";
+      return;
+    }
+
+    reviewTargetBox.style.display = "block";
+    btnSendReply.style.display = "inline-flex";
+
+    const liveAddrs = new Set(terms.map((t) => t.address));
+    if (!state.terminalManuallyPicked || !liveAddrs.has(state.selectedTerminal)) {
+      if (data.matchedTerminal && liveAddrs.has(data.matchedTerminal)) {
+        state.selectedTerminal = data.matchedTerminal;
+        state.terminalManuallyPicked = false;
+      } else if (terms.length) {
+        state.selectedTerminal = terms[0].address;
+      } else {
+        state.selectedTerminal = "";
+      }
+    }
+
+    termSelectEl.innerHTML = "";
+    if (!terms.length) {
+      const opt = document.createElement("option");
+      opt.value = "";
+      opt.textContent = "稼働中の Herdr ターミナルなし（コピーのみ可）";
+      termSelectEl.appendChild(opt);
+      matchBadgeEl.style.display = "none";
+    } else {
+      terms.forEach((t) => {
+        const opt = document.createElement("option");
+        opt.value = t.address;
+        const labelParts = [t.address];
+        if (t.agentKey) labelParts.push(t.agentKey);
+        else if (t.agent) labelParts.push(t.agent.split(/[\\/]/).pop());
+        if (t.where) labelParts.push(t.where);
+        if (t.status) labelParts.push("[" + t.status + "]");
+        opt.textContent = labelParts.join(" · ");
+        termSelectEl.appendChild(opt);
+      });
+      termSelectEl.value = state.selectedTerminal;
+      const isAuto =
+        state.selectedTerminal &&
+        state.selectedTerminal === data.matchedTerminal &&
+        Boolean(data.matchConfidence);
+      matchBadgeEl.style.display = isAuto ? "inline-block" : "none";
+      matchBadgeEl.textContent = data.matchConfidence === "explicit" ? "指定中" : "自動一致";
+    }
+
+    // Update live status pill in topbar
+    const activeTerm = terms.find((t) => t.address === state.selectedTerminal);
+    if (activeTerm) {
+      const st = activeTerm.status || "live";
+      livePill.style.display = "inline-flex";
+      livePill.innerHTML =
+        '<span class="status-dot st-' +
+        escapeHtml(st) +
+        '"></span>' +
+        escapeHtml(activeTerm.address + (activeTerm.status ? " · " + activeTerm.status : ""));
+      livePill.title = (activeTerm.where || "") + (activeTerm.cwd ? " (" + activeTerm.cwd + ")" : "");
+    } else {
+      livePill.style.display = "none";
+    }
+
+    updateReplyActionButtons();
+  }
+
+  function updateReplyActionButtons() {
+    const payloadText = buildReplyPayloadText();
+    const hasText = Boolean(payloadText);
+    const hasTerm = Boolean(state.selectedTerminal);
+
+    btnSendReply.disabled = sendingReply || !hasText || !hasTerm;
+    btnCopyReply.disabled = !hasText;
+
+    if (hasText && state.comments.length > 0) {
+      reviewPreviewEl.style.display = "block";
+      reviewPreviewPreEl.textContent = payloadText;
+    } else {
+      reviewPreviewEl.style.display = "none";
+    }
+  }
+
+  function renderReviewPanel() {
+    const count = state.comments.length;
+    reviewCountEl.textContent = String(count);
+    reviewCountEl.style.display = count > 0 ? "inline-flex" : "none";
+    panelCountEl.textContent = count + "件";
+    btnClearComments.style.display = count > 0 ? "inline-flex" : "none";
+
+    reviewCommentsListEl.innerHTML = "";
+    if (!count) {
+      const empty = document.createElement("div");
+      empty.className = "review-empty";
+      empty.innerHTML =
+        "本文の左端 <strong>+</strong> ボタンや、<br>テキストを選択して <strong>💬 コメント追加</strong> すると<br>ここに複数箇所のレビューコメントが溜まります。<br><br>下の入力欄だけでも単発返信できます。";
+      reviewCommentsListEl.appendChild(empty);
+    } else {
+      state.comments.forEach((c, idx) => {
+        const card = document.createElement("div");
+        card.className = "review-card";
+
+        const head = document.createElement("div");
+        head.className = "review-card-head";
+        const loc = document.createElement("span");
+        loc.textContent = "#" + (idx + 1) + " · " + c.respLabel + (c.heading ? " / " + c.heading : "");
+        const acts = document.createElement("div");
+        acts.className = "bar-actions";
+
+        const jumpBtn = document.createElement("button");
+        jumpBtn.type = "button";
+        jumpBtn.className = "code-copy";
+        jumpBtn.textContent = "表示";
+        jumpBtn.addEventListener("click", () => {
+          if (state.mode === "single" && c.msgIdx !== state.selectedIdx && !data.isSingleDoc) {
+            state.selectedIdx = c.msgIdx;
+            render();
+          }
+          const target =
+            (c.blockIdx >= 0
+              ? root.querySelector('.md-block[data-msg-idx="' + c.msgIdx + '"][data-block-idx="' + c.blockIdx + '"]')
+              : null) || root.querySelector('.doc-card[data-msg-idx="' + c.msgIdx + '"]');
+          if (target) target.scrollIntoView({ behavior: "smooth", block: "center" });
+        });
+
+        const delBtn = document.createElement("button");
+        delBtn.type = "button";
+        delBtn.className = "code-copy";
+        delBtn.textContent = "×";
+        delBtn.title = "削除";
+        delBtn.addEventListener("click", () => deleteComment(c.id));
+
+        acts.appendChild(jumpBtn);
+        acts.appendChild(delBtn);
+        head.appendChild(loc);
+        head.appendChild(acts);
+        card.appendChild(head);
+
+        if (c.quote) {
+          const q = document.createElement("div");
+          q.className = "review-card-quote";
+          q.textContent = c.quote;
+          card.appendChild(q);
+        }
+        const body = document.createElement("div");
+        body.className = "review-card-body";
+        body.textContent = c.comment;
+        card.appendChild(body);
+        reviewCommentsListEl.appendChild(card);
+      });
+    }
+
+    renderTerminalSelector();
+  }
+
+  function showReviewError(msg, allowForce) {
+    if (!msg) {
+      reviewErrorEl.classList.remove("show");
+      reviewErrorEl.textContent = "";
+      btnForceReply.style.display = "none";
+      return;
+    }
+    reviewErrorEl.textContent = msg;
+    reviewErrorEl.classList.add("show");
+    btnForceReply.style.display = allowForce ? "inline-flex" : "none";
+  }
+
+  async function sendReply(force) {
+    const text = buildReplyPayloadText();
+    const terminal = state.selectedTerminal;
+    if (!text || !terminal || sendingReply) return;
+
+    sendingReply = true;
+    showReviewError("", false);
+    btnSendReply.textContent = "送信中…";
+    updateReplyActionButtons();
+
+    try {
+      const resp = await fetch("/api/reply", {
+        method: "POST",
+        headers: {
+          "Content-Type": "application/json",
+          "X-Agent-View-Token": data.csrfToken || "",
+        },
+        body: JSON.stringify({ terminal, text, force: Boolean(force) }),
+      });
+      const resJson = await resp.json().catch(() => ({}));
+      if (resp.ok && resJson.ok) {
+        state.comments = [];
+        saveCommentsForCurrentConv();
+        overallCommentEl.value = "";
+        activeComposer = null;
+        refreshInlineAnnotations();
+        renderReviewPanel();
+        showToast(terminal + " へ送信しました");
+        startPostSendWatch();
+      } else {
+        const isBlocked = resJson.kind === "blocked" || resp.status === 409;
+        const msg =
+          (resJson.error || "送信に失敗しました") +
+          (resJson.hint ? " (" + resJson.hint + ")" : "");
+        showReviewError(msg, isBlocked);
+      }
+    } catch (err) {
+      showReviewError("サーバー通信エラー: " + (err && err.message ? err.message : String(err)), false);
+    } finally {
+      sendingReply = false;
+      btnSendReply.textContent = "送信 (Ctrl+Enter)";
+      updateReplyActionButtons();
+    }
+  }
+
+  function stopPostSendWatch() {
+    if (postSendTimer) {
+      clearInterval(postSendTimer);
+      postSendTimer = null;
+    }
+    postSendPolls = 0;
+  }
+
+  function startPostSendWatch() {
+    if (!data.serverMode) return;
+    stopPostSendWatch();
+    const baselineCount = (data.messages || []).length;
+    const baselineMtime = data.mtime || 0;
+    const baselineConv = data.convId || "";
+
+    postSendTimer = setInterval(async () => {
+      postSendPolls++;
+      if (postSendPolls > 60) {
+        stopPostSendWatch();
+        return;
+      }
+      try {
+        const sep = window.location.search ? "&" : "?";
+        const resp = await fetch("/api/view" + window.location.search + sep + "meta_only=1", {
+          cache: "no-store",
+        });
+        if (!resp.ok) return;
+        const meta = await resp.json();
+        if (Array.isArray(meta.liveTerminals)) {
+          data.liveTerminals = meta.liveTerminals;
+          renderTerminalSelector();
+        }
+        const changed =
+          meta.convId !== baselineConv ||
+          meta.messageCount > baselineCount ||
+          (meta.mtime && meta.mtime > baselineMtime);
+        if (changed) {
+          const term = (meta.liveTerminals || []).find((t) => t.address === state.selectedTerminal);
+          const stLabel = term && term.status === "working" ? "（生成中…）" : "";
+          updateBannerTextEl.textContent = "新しい応答があります " + stLabel;
+          updateBannerEl.classList.add("show");
+          if (!term || term.status !== "working") {
+            stopPostSendWatch();
+          }
+        }
+      } catch (_) {}
+    }, 3000);
+  }
+
+  async function refreshTerminalsOnly() {
+    if (!data.serverMode) return;
+    try {
+      const resp = await fetch("/api/terminals", { cache: "no-store" });
+      if (!resp.ok) return;
+      const json = await resp.json();
+      data.liveTerminals = json.terminals || [];
+      renderTerminalSelector();
+      showToast("ターミナル状態を更新しました");
+    } catch (_) {}
+  }
+
+  async function fetchSessionsList() {
+    if (!data.serverMode) return;
+    sessionsListEl.innerHTML = '<div class="toc-empty">読み込み中…</div>';
+    try {
+      const resp = await fetch("/api/sessions?limit=35", { cache: "no-store" });
+      if (!resp.ok) throw new Error("HTTP " + resp.status);
+      sessionsCache = await resp.json();
+      renderSessionsList();
+    } catch (err) {
+      sessionsListEl.innerHTML =
+        '<div class="toc-empty">取得失敗: ' + escapeHtml(err.message || String(err)) + "</div>";
+    }
+  }
+
+  function renderSessionsList() {
+    if (!sessionsCache) return;
+    const q = (sessFilterEl.value || "").trim().toLowerCase();
+    sessionsListEl.innerHTML = "";
+
+    // 1. Global Latest (auto-follow /)
+    const latestBtn = document.createElement("button");
+    latestBtn.type = "button";
+    latestBtn.className = "sess-item" + (data.followMode === "latest" ? " active" : "");
+    latestBtn.innerHTML =
+      '<div class="sess-item-top"><span class="mini-tag mmd">LIVE</span><span class="sess-item-title">最新のセッション (自動追従)</span></div>' +
+      '<div class="sess-item-sub">リロードで常に全エージェント最新を表示</div>';
+    latestBtn.addEventListener("click", () => navigateToSearch(""));
+    sessionsListEl.appendChild(latestBtn);
+
+    // 2. Live Herdr Agents
+    const liveAgents = (sessionsCache.liveTerminals || []).filter((t) => {
+      if (!t.isAgent) return false;
+      if (!q) return true;
+      return [t.address, t.agentKey, t.where, t.cwd, t.status].join(" ").toLowerCase().includes(q);
+    });
+    if (liveAgents.length) {
+      const h = document.createElement("div");
+      h.className = "sess-group-title";
+      h.textContent = "Live Agents (" + liveAgents.length + ")";
+      sessionsListEl.appendChild(h);
+
+      liveAgents.forEach((t) => {
+        const isActive = data.query && data.query.terminal === t.address && !data.query.target;
+        const btn = document.createElement("button");
+        btn.type = "button";
+        btn.className = "sess-item" + (isActive ? " active" : "");
+        const st = t.status || "live";
+        btn.innerHTML =
+          '<div class="sess-item-top">' +
+          '<span class="status-dot st-' + escapeHtml(st) + '"></span>' +
+          '<span class="mini-tag">' + escapeHtml(t.agentKey || "agent") + "</span>" +
+          '<span class="sess-item-title">' + escapeHtml(t.address + (t.where ? " · " + t.where : "")) + "</span>" +
+          "</div>" +
+          '<div class="sess-item-sub">' + escapeHtml((t.status ? t.status + " · " : "") + (t.cwd || "")) + "</div>";
+        btn.addEventListener("click", () => {
+          const p = new URLSearchParams();
+          p.set("terminal", t.address);
+          if (t.agentKey) p.set("agent", t.agentKey);
+          if (t.cwd) p.set("cwd", t.cwd);
+          navigateToSearch("?" + p.toString());
+        });
+        sessionsListEl.appendChild(btn);
+      });
+    }
+
+    // 3. Recent Sessions
+    const recents = (sessionsCache.sessions || []).filter((s) => {
+      if (!q) return true;
+      return [s.agent, s.title, s.cwd, s.preview, s.hasMermaid ? "mermaid" : ""]
+        .join(" ")
+        .toLowerCase()
+        .includes(q);
+    });
+    if (recents.length) {
+      const h = document.createElement("div");
+      h.className = "sess-group-title";
+      h.textContent = "Recent Sessions (" + recents.length + ")";
+      sessionsListEl.appendChild(h);
+
+      recents.forEach((s) => {
+        const isActive = data.sourcePath === s.path;
+        const btn = document.createElement("button");
+        btn.type = "button";
+        btn.className = "sess-item" + (isActive ? " active" : "");
+        btn.innerHTML =
+          '<div class="sess-item-top">' +
+          '<span class="mini-tag">' + escapeHtml(s.agent) + "</span>" +
+          '<span class="sess-item-title">' + escapeHtml(s.title) + "</span>" +
+          (s.hasMermaid ? '<span class="mini-tag mmd">MMD</span>' : "") +
+          "</div>" +
+          '<div class="sess-item-sub">' + escapeHtml(s.modified + " · " + s.assistantCount + " res") + "</div>";
+        btn.addEventListener("click", () => {
+          const p = new URLSearchParams();
+          p.set("path", s.path);
+          p.set("agent", s.agent);
+          navigateToSearch("?" + p.toString());
+        });
+        sessionsListEl.appendChild(btn);
+      });
+    }
+  }
+
+  async function loadFromSearch(searchStr, opts) {
+    if (!data.serverMode) return;
+    const isReloadSame = opts && opts.isReload;
+    const prevConvId = data.convId;
+    btnReload.disabled = true;
+    try {
+      const resp = await fetch("/api/view" + (searchStr || ""), { cache: "no-store" });
+      const nextData = await resp.json();
+      if (!resp.ok) {
+        showToast(nextData.error || "読み込みに失敗しました");
+        return;
+      }
+      data = nextData;
+      document.title = (data.title || "Agent Preview") + " — Agent Preview";
+      const sameConv = data.convId === prevConvId;
+      if (!sameConv) {
+        state.mode = data.initialMode || "single";
+        state.terminalManuallyPicked = false;
+        activeComposer = null;
+        loadCommentsForCurrentConv();
+      } else if (data.query && data.query.mode === "all") {
+        state.mode = "all";
+      }
+      recomputeIndices(false);
+      updateBannerEl.classList.remove("show");
+      stopPostSendWatch();
+      render();
+      if (sessionsCache) renderSessionsList();
+      if (isReloadSame) showToast("最新の状態に更新しました (" + (data.loadedAt || "") + ")");
+    } catch (err) {
+      showToast("更新エラー: " + (err && err.message ? err.message : String(err)));
+    } finally {
+      btnReload.disabled = false;
+    }
+  }
+
+  function navigateToSearch(searchStr) {
+    const targetUrl = "/" + (searchStr || "");
+    if (window.location.pathname + window.location.search !== targetUrl) {
+      window.history.pushState(null, "", targetUrl);
+    }
+    loadFromSearch(searchStr || "", { isReload: false });
+  }
+
   async function runMermaid() {
     const stages = Array.from(root.querySelectorAll(".mermaid-stage[data-mermaid-src]"));
     if (!stages.length) return;
     if (typeof window.mermaid === "undefined") {
       stages.forEach((stage) => {
-        stage.innerHTML = '<div class="mermaid-err">Mermaid CDN could not be loaded (offline?). Toggle Source to inspect code.</div>';
+        stage.innerHTML =
+          '<div class="mermaid-err">Mermaid CDN could not be loaded (offline?). Toggle Source to inspect code.</div>';
       });
       return;
     }
@@ -2122,7 +4655,7 @@ HTML_TEMPLATE = r"""<!DOCTYPE html>
 
     for (const stage of stages) {
       const src = stage.dataset.mermaidSrc || "";
-      const id = "mmd-" + (++mermaidSeq);
+      const id = "mmd-" + ++mermaidSeq;
       try {
         const res = await mermaid.render(id, src);
         stage.innerHTML = res.svg;
@@ -2130,13 +4663,18 @@ HTML_TEMPLATE = r"""<!DOCTYPE html>
       } catch (err) {
         const msg = err && err.message ? err.message : String(err);
         stage.innerHTML =
-          '<div class="mermaid-err">Mermaid syntax error: ' + escapeHtml(msg) + "</div>" +
-          '<pre class="raw-pre" style="text-align:left">' + escapeHtml(src) + "</pre>";
+          '<div class="mermaid-err">Mermaid syntax error: ' +
+          escapeHtml(msg) +
+          "</div>" +
+          '<pre class="raw-pre" style="text-align:left">' +
+          escapeHtml(src) +
+          "</pre>";
       }
     }
   }
 
   function getActiveMarkdownText() {
+    if (!data.messages || !data.messages.length) return "";
     if (state.mode === "single" || data.isSingleDoc) {
       const m = data.messages[state.selectedIdx];
       return m ? m.content : "";
@@ -2155,24 +4693,24 @@ HTML_TEMPLATE = r"""<!DOCTYPE html>
       root.querySelectorAll(".turn").forEach((turnEl, idx) => {
         const turnId = "turn-" + idx;
         turnEl.id = turnId;
-        const roleLabel = turnEl.dataset.label || ("Turn " + (idx + 1));
+        const roleLabel = turnEl.dataset.label || "Turn " + (idx + 1);
         entries.push({ id: turnId, text: roleLabel, cls: "toc-turn" });
         turnEl.querySelectorAll(".md-body h1, .md-body h2").forEach((h) => {
-          const id = "h-" + (++hid);
+          const id = "h-" + ++hid;
           h.id = id;
           entries.push({
             id,
-            text: h.textContent.trim(),
+            text: h.textContent.replace(/^\+\s*/, "").trim(),
             cls: h.tagName === "H1" ? "lvl-2" : "lvl-3",
           });
         });
       });
     } else {
       root.querySelectorAll(".md-body h1, .md-body h2, .md-body h3").forEach((h) => {
-        const id = "h-" + (++hid);
+        const id = "h-" + ++hid;
         h.id = id;
         const lvl = h.tagName === "H1" ? "lvl-1" : h.tagName === "H2" ? "lvl-2" : "lvl-3";
-        entries.push({ id, text: h.textContent.trim(), cls: lvl });
+        entries.push({ id, text: h.textContent.replace(/^\+\s*/, "").trim(), cls: lvl });
       });
     }
 
@@ -2214,7 +4752,7 @@ HTML_TEMPLATE = r"""<!DOCTYPE html>
     buildToc._observer = observer;
   }
 
-  function renderBody(el, mdText) {
+  function renderBody(el, mdText, msgIdx, commentable) {
     if (state.raw) {
       const pre = document.createElement("pre");
       pre.className = "raw-pre";
@@ -2225,6 +4763,7 @@ HTML_TEMPLATE = r"""<!DOCTYPE html>
       div.className = "md-body";
       div.innerHTML = renderMarkdownToHtml(mdText);
       enhanceMarkdownElement(div);
+      if (commentable) attachCommentableBlocks(div, msgIdx);
       el.appendChild(div);
     }
   }
@@ -2241,16 +4780,44 @@ HTML_TEMPLATE = r"""<!DOCTYPE html>
   }
 
   function render() {
+    hideSelPopover();
     agentPill.textContent = data.agent || "agent";
-    titleEl.textContent = data.title;
+    titleEl.textContent = data.title || "Agent Preview";
     root.innerHTML = "";
+
+    // Server mode topbar buttons
+    btnReload.style.display = data.serverMode ? "inline-flex" : "none";
+    btnLatest.style.display =
+      data.serverMode && data.followMode !== "latest" ? "inline-flex" : "none";
+    sidebarTabs.style.display = data.serverMode ? "flex" : "none";
 
     if (data.cwd) {
       const cwdBar = document.createElement("div");
       cwdBar.className = "cwd-bar";
-      cwdBar.textContent = data.cwd;
+      const followTag =
+        data.serverMode && data.followMode === "latest"
+          ? "[最新追従] "
+          : data.serverMode && data.followMode === "terminal"
+          ? "[" + (data.query.terminal || "live") + " 追従] "
+          : "";
+      cwdBar.textContent = followTag + data.cwd + (data.loadedAt ? " · 読込 " + data.loadedAt : "");
       cwdBar.title = data.sourcePath || data.cwd;
       root.appendChild(cwdBar);
+    }
+
+    if (!data.messages || !data.messages.length) {
+      modeSeg.style.display = "none";
+      metaEl.textContent = "";
+      const errCard = document.createElement("div");
+      errCard.className = "error-card";
+      errCard.innerHTML =
+        "<p><strong>" +
+        escapeHtml(data.error || "表示できるメッセージがありません") +
+        "</strong></p><p>左の「セッション」タブから別のセッションを選ぶか、更新ボタンを押してください。</p>";
+      root.appendChild(errCard);
+      buildToc();
+      renderReviewPanel();
+      return;
     }
 
     if (!data.isSingleDoc && data.messages.length > 1) {
@@ -2258,53 +4825,102 @@ HTML_TEMPLATE = r"""<!DOCTYPE html>
       btnSingle.classList.toggle("active", state.mode === "single");
       btnAll.classList.toggle("active", state.mode === "all");
       btnAll.textContent = "会話全体 (" + data.messages.length + ")";
+    } else {
+      modeSeg.style.display = "none";
     }
 
     if (state.mode === "single" || data.isSingleDoc) {
-      const m = data.messages[state.selectedIdx] || data.messages[data.messages.length - 1];
+      const msgIdx = state.selectedIdx;
+      const m = data.messages[msgIdx] || data.messages[data.messages.length - 1];
       const parts = [];
       if (m.createdAt) parts.push(m.createdAt);
       if (m.model) parts.push(m.model);
       parts.push(m.content.length.toLocaleString() + " chars");
       metaEl.textContent = parts.join(" · ");
 
+      const nav = document.createElement("div");
+      nav.className = "single-nav";
+      const navLeft = document.createElement("div");
+      navLeft.className = "single-nav-btns";
+
       if (!data.isSingleDoc && assistantIndices.length > 1) {
-        const pos = assistantIndices.indexOf(state.selectedIdx);
-        const nav = document.createElement("div");
-        nav.className = "single-nav";
-        const info = document.createElement("span");
-        info.textContent =
-          "Response " + (pos >= 0 ? pos + 1 : 1) + " / " + assistantIndices.length +
-          (m.isIntermediate ? " (途中メッセージ)" : "");
-        const btns = document.createElement("div");
-        btns.className = "single-nav-btns";
+        const pos = assistantIndices.indexOf(msgIdx);
+        const sel = document.createElement("select");
+        sel.className = "resp-select";
+        sel.title = "表示するレスポンスを選択";
+        assistantIndices.forEach((aIdx, i) => {
+          const am = data.messages[aIdx];
+          const opt = document.createElement("option");
+          opt.value = String(aIdx);
+          opt.textContent =
+            "#" +
+            (i + 1) +
+            "/" +
+            assistantIndices.length +
+            (am.isIntermediate ? " [途中]" : "") +
+            " " +
+            firstLineSnippet(am.content, 38);
+          sel.appendChild(opt);
+        });
+        sel.value = String(msgIdx);
+        sel.addEventListener("change", () => {
+          state.selectedIdx = Number(sel.value);
+          render();
+          window.scrollTo(0, 0);
+        });
+        navLeft.appendChild(sel);
 
         const prevBtn = document.createElement("button");
-        prevBtn.className = "btn";
+        prevBtn.className = "btn btn-sm";
         prevBtn.textContent = "← 前";
         prevBtn.disabled = pos <= 0;
         prevBtn.addEventListener("click", () => moveResponse(-1));
 
         const nextBtn = document.createElement("button");
-        nextBtn.className = "btn";
+        nextBtn.className = "btn btn-sm";
         nextBtn.textContent = "次 →";
         nextBtn.disabled = pos < 0 || pos >= assistantIndices.length - 1;
         nextBtn.addEventListener("click", () => moveResponse(1));
 
-        btns.appendChild(prevBtn);
-        btns.appendChild(nextBtn);
-        nav.appendChild(info);
-        nav.appendChild(btns);
-        root.appendChild(nav);
+        navLeft.appendChild(prevBtn);
+        navLeft.appendChild(nextBtn);
+      } else {
+        const info = document.createElement("span");
+        info.textContent = getResponseLabel(msgIdx);
+        navLeft.appendChild(info);
       }
+
+      const navRight = document.createElement("div");
+      navRight.className = "single-nav-btns";
+      const commentRespBtn = document.createElement("button");
+      commentRespBtn.type = "button";
+      commentRespBtn.className = "btn btn-sm";
+      commentRespBtn.textContent = "💬 このレスポンスにコメント";
+      commentRespBtn.addEventListener("click", () => {
+        openInlineComposer({
+          msgIdx,
+          blockIdx: -1,
+          heading: "",
+          quote: "",
+          editId: null,
+        });
+      });
+      navRight.appendChild(commentRespBtn);
+
+      nav.appendChild(navLeft);
+      nav.appendChild(navRight);
+      root.appendChild(nav);
 
       const card = document.createElement("article");
       card.className = "doc-card";
-      renderBody(card, m.content);
+      card.dataset.msgIdx = String(msgIdx);
+      card.dataset.role = m.role;
+      renderBody(card, m.content, msgIdx, true);
       root.appendChild(card);
     } else {
       const totalChars = data.messages.reduce((acc, m) => acc + m.content.length, 0);
-      metaEl.textContent = data.messages.length + " messages · " + totalChars.toLocaleString() + " chars";
+      metaEl.textContent =
+        data.messages.length + " messages · " + totalChars.toLocaleString() + " chars";
 
       let userNum = 0;
       let asstNum = 0;
@@ -2315,13 +4931,16 @@ HTML_TEMPLATE = r"""<!DOCTYPE html>
         if (i === state.selectedIdx) cls.push("turn-selected");
         wrap.className = cls.join(" ");
 
-        const label = m.role === "user"
-          ? "User #" + (++userNum)
-          : "Assistant #" + (++asstNum) + (m.isIntermediate ? " (途中)" : "");
+        const label =
+          m.role === "user"
+            ? "User #" + ++userNum
+            : "Assistant #" + ++asstNum + (m.isIntermediate ? " (途中)" : "");
         wrap.dataset.label = label;
 
         const card = document.createElement("article");
         card.className = "doc-card";
+        card.dataset.msgIdx = String(i);
+        card.dataset.role = m.role;
 
         const header = document.createElement("div");
         header.className = "turn-header";
@@ -2334,51 +4953,245 @@ HTML_TEMPLATE = r"""<!DOCTYPE html>
           b.textContent = m.model;
           left.appendChild(b);
         }
-        const right = document.createElement("span");
-        right.textContent = m.createdAt || "";
+        if (m.role === "assistant") {
+          const cBadge = document.createElement("span");
+          cBadge.className = "badge turn-comment-count";
+          cBadge.dataset.msgIdx = String(i);
+          cBadge.style.display = "none";
+          left.appendChild(cBadge);
+        }
+
+        const right = document.createElement("div");
+        right.className = "turn-actions";
+        if (m.createdAt) {
+          const ts = document.createElement("span");
+          ts.textContent = m.createdAt;
+          right.appendChild(ts);
+        }
+        if (m.role === "assistant") {
+          const cBtn = document.createElement("button");
+          cBtn.type = "button";
+          cBtn.className = "btn btn-sm";
+          cBtn.textContent = "+ コメント";
+          cBtn.addEventListener("click", () => {
+            state.selectedIdx = i;
+            openInlineComposer({
+              msgIdx: i,
+              blockIdx: -1,
+              heading: "",
+              quote: "",
+              editId: null,
+            });
+          });
+          right.appendChild(cBtn);
+        }
+
         header.appendChild(left);
         header.appendChild(right);
-
         card.appendChild(header);
-        renderBody(card, m.content);
+        renderBody(card, m.content, i, m.role === "assistant");
         wrap.appendChild(card);
         root.appendChild(wrap);
       });
     }
 
+    refreshInlineAnnotations();
+    renderReviewPanel();
     buildToc();
     if (!state.raw) {
       runMermaid();
     }
   }
 
-  btnSingle.addEventListener("click", () => { state.mode = "single"; render(); window.scrollTo(0, 0); });
-  btnAll.addEventListener("click", () => { state.mode = "all"; render(); });
-  btnToc.addEventListener("click", () => { state.tocHidden = !state.tocHidden; applyLayoutPrefs(); });
+  // Text selection popover for quoting/commenting
+  function updateSelectionPopover() {
+    const sel = window.getSelection();
+    if (!sel || sel.isCollapsed || !sel.rangeCount) {
+      hideSelPopover();
+      return;
+    }
+    const text = sel.toString().trim();
+    if (!text || text.length < 2) {
+      hideSelPopover();
+      return;
+    }
+    const range = sel.getRangeAt(0);
+    const common =
+      range.commonAncestorContainer.nodeType === 1
+        ? range.commonAncestorContainer
+        : range.commonAncestorContainer.parentElement;
+    if (!common || !common.closest) {
+      hideSelPopover();
+      return;
+    }
+    if (common.closest(".inline-composer, .inline-thread, .review-panel, .topbar, .sidebar")) {
+      hideSelPopover();
+      return;
+    }
+    const card = common.closest(".doc-card[data-msg-idx]");
+    if (!card || card.dataset.role === "user") {
+      hideSelPopover();
+      return;
+    }
+    const block = common.closest(".md-block[data-block-idx]");
+    const rect = range.getBoundingClientRect();
+    if (!rect || (rect.width === 0 && rect.height === 0)) {
+      hideSelPopover();
+      return;
+    }
+
+    pendingSelection = {
+      msgIdx: Number(card.dataset.msgIdx),
+      blockIdx: block ? Number(block.dataset.blockIdx) : -1,
+      heading: block ? block.dataset.heading || "" : "",
+      quote: text.length > 500 ? text.slice(0, 500) + "…" : text,
+    };
+
+    const top = Math.max(62, rect.top - 44);
+    const left = Math.min(window.innerWidth - 220, Math.max(12, rect.left + rect.width / 2 - 96));
+    selPopoverEl.style.top = top + "px";
+    selPopoverEl.style.left = left + "px";
+    selPopoverEl.classList.add("show");
+  }
+
+  document.addEventListener("mouseup", () => setTimeout(updateSelectionPopover, 10));
+  document.addEventListener("mousedown", (e) => {
+    if (!selPopoverEl.contains(e.target)) hideSelPopover();
+  });
+
+  selAddCommentBtn.addEventListener("click", () => {
+    if (!pendingSelection) return;
+    const spec = { ...pendingSelection, editId: null };
+    window.getSelection().removeAllRanges();
+    openInlineComposer(spec);
+  });
+
+  selQuoteReplyBtn.addEventListener("click", () => {
+    if (!pendingSelection) return;
+    const quoted = pendingSelection.quote
+      .split(/\r?\n/)
+      .map((l) => "> " + l)
+      .join("\n");
+    const cur = overallCommentEl.value;
+    overallCommentEl.value = (cur ? cur.trimEnd() + "\n\n" : "") + quoted + "\n\n";
+    window.getSelection().removeAllRanges();
+    hideSelPopover();
+    setReviewOpen(true);
+    updateReplyActionButtons();
+    overallCommentEl.focus();
+  });
+
+  // Event listeners
+  btnSingle.addEventListener("click", () => {
+    state.mode = "single";
+    render();
+    window.scrollTo(0, 0);
+  });
+  btnAll.addEventListener("click", () => {
+    state.mode = "all";
+    render();
+  });
+  btnToc.addEventListener("click", () => {
+    state.tocHidden = !state.tocHidden;
+    applyLayoutPrefs();
+  });
+  tabToc.addEventListener("click", () => setSidebarTab("toc"));
+  tabSessions.addEventListener("click", () => setSidebarTab("sessions"));
+  sessFilterEl.addEventListener("input", renderSessionsList);
+  sessRefreshBtn.addEventListener("click", fetchSessionsList);
+  btnReload.addEventListener("click", () =>
+    loadFromSearch(window.location.search, { isReload: true })
+  );
+  btnLatest.addEventListener("click", () => navigateToSearch(""));
+  btnApplyUpdate.addEventListener("click", () =>
+    loadFromSearch(window.location.search, { isReload: true })
+  );
   btnWidth.addEventListener("click", () => {
     state.wide = !state.wide;
     localStorage.setItem("agent-view-wide", state.wide ? "1" : "0");
     applyLayoutPrefs();
   });
-  btnRaw.addEventListener("click", () => { state.raw = !state.raw; applyLayoutPrefs(); render(); });
+  btnRaw.addEventListener("click", () => {
+    state.raw = !state.raw;
+    applyLayoutPrefs();
+    render();
+  });
   btnCopy.addEventListener("click", () => {
-    navigator.clipboard.writeText(getActiveMarkdownText()).then(() => showToast("Markdown をコピーしました"));
+    navigator.clipboard
+      .writeText(getActiveMarkdownText())
+      .then(() => showToast("Markdown をコピーしました"));
   });
   btnTheme.addEventListener("click", () => {
     state.theme = state.theme === "dark" ? "light" : "dark";
     applyTheme();
     if (!state.raw && root.querySelector(".mermaid-card")) render();
   });
+  btnReview.addEventListener("click", () => setReviewOpen(state.reviewHidden));
+  btnCloseReview.addEventListener("click", () => setReviewOpen(false));
+  btnClearComments.addEventListener("click", () => {
+    state.comments = [];
+    saveCommentsForCurrentConv();
+    refreshInlineAnnotations();
+    renderReviewPanel();
+    showToast("コメントをクリアしました");
+  });
+
+  termSelectEl.addEventListener("change", () => {
+    state.selectedTerminal = termSelectEl.value;
+    state.terminalManuallyPicked = true;
+    showReviewError("", false);
+    renderTerminalSelector();
+  });
+  btnRefreshTerms.addEventListener("click", refreshTerminalsOnly);
+  overallCommentEl.addEventListener("input", updateReplyActionButtons);
+  overallCommentEl.addEventListener("keydown", (e) => {
+    if (e.key === "Enter" && (e.ctrlKey || e.metaKey)) {
+      e.preventDefault();
+      if (data.serverMode && state.selectedTerminal) {
+        sendReply(false);
+      } else {
+        btnCopyReply.click();
+      }
+    }
+  });
+  btnSendReply.addEventListener("click", () => sendReply(false));
+  btnForceReply.addEventListener("click", () => sendReply(true));
+  btnCopyReply.addEventListener("click", () => {
+    const text = buildReplyPayloadText();
+    if (!text) return;
+    navigator.clipboard.writeText(text).then(() => showToast("返信テキストをコピーしました"));
+  });
 
   document.getElementById("modal-close").addEventListener("click", closeModal);
   document.getElementById("modal-zoom-in").addEventListener("click", () => setModalZoom(modalZoom + 0.2));
   document.getElementById("modal-zoom-out").addEventListener("click", () => setModalZoom(modalZoom - 0.2));
   document.getElementById("modal-zoom-reset").addEventListener("click", () => setModalZoom(1));
-  modal.addEventListener("click", (e) => { if (e.target === modal) closeModal(); });
+  modal.addEventListener("click", (e) => {
+    if (e.target === modal) closeModal();
+  });
+
+  window.addEventListener("popstate", () => {
+    if (data.serverMode) loadFromSearch(window.location.search, { isReload: false });
+  });
 
   document.addEventListener("keydown", (e) => {
+    if (e.key === "Escape") {
+      if (modal.classList.contains("open")) {
+        closeModal();
+        return;
+      }
+      if (activeComposer) {
+        closeInlineComposer();
+        return;
+      }
+      hideSelPopover();
+      return;
+    }
+    const tag = e.target && e.target.tagName ? e.target.tagName.toUpperCase() : "";
+    if (tag === "INPUT" || tag === "TEXTAREA" || tag === "SELECT" || (e.target && e.target.isContentEditable)) {
+      return;
+    }
     if (e.metaKey || e.ctrlKey || e.altKey) return;
-    if (e.key === "Escape" && modal.classList.contains("open")) { closeModal(); return; }
     if (modal.classList.contains("open")) return;
     if (e.key === "ArrowLeft") moveResponse(-1);
     else if (e.key === "ArrowRight") moveResponse(1);
@@ -2386,12 +5199,18 @@ HTML_TEMPLATE = r"""<!DOCTYPE html>
     else if (e.key === "t") btnTheme.click();
     else if (e.key === "w") btnWidth.click();
     else if (e.key === "m") btnToc.click();
+    else if (e.key === "c") btnReview.click();
+    else if (e.key === "u" && data.serverMode) btnReload.click();
     else if (e.key === "a" && !data.isSingleDoc) {
       state.mode = state.mode === "single" ? "all" : "single";
       render();
     }
   });
 
+  // Init
+  recomputeIndices(false);
+  loadCommentsForCurrentConv();
+  if (state.comments.length > 0) state.reviewHidden = false;
   applyTheme();
   applyLayoutPrefs();
   render();

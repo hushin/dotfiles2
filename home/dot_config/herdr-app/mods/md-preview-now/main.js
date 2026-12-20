@@ -1,5 +1,5 @@
-// One-shot quick preview: immediately renders the focused agent's latest
-// Markdown / Mermaid response as HTML in the browser, posts a toast, and closes.
+// One-shot quick preview: opens the focused agent's latest Markdown / Mermaid
+// response on the live local preview server (reloadable + hc send reply), posts a toast, and closes.
 
 import { View, div, svg } from "gpui-kit";
 import { h_flex } from "gpui-base";
@@ -91,9 +91,14 @@ function resolveTargetArgs() {
     }
   }
 
-  const args = ["--json-result", "--agent", agentKey];
-  if (cwd) args.push("--cwd", cwd);
-  if (terminal) args.push("--terminal", terminal);
+  const args = ["--json-result"];
+  if (agentKey !== "auto" || cwd || terminal) {
+    args.push("--agent", agentKey);
+    if (cwd) args.push("--cwd", cwd);
+    if (terminal) args.push("--terminal", terminal);
+  } else {
+    args.push("--latest");
+  }
   return { args, label };
 }
 
@@ -113,8 +118,8 @@ export default class MdPreviewNow extends View {
           info = JSON.parse(res.stdout.trim());
         } catch {}
         const detail = info
-          ? `${(info.agent || "agent").toUpperCase()} · ${info.title}${info.hasMermaid ? " · Mermaid" : ""}`
-          : "Opened HTML preview in browser";
+          ? `${(info.agent || "agent").toUpperCase()} · ${info.title}${info.hasMermaid ? " · Mermaid" : ""}${info.serverPort ? ` · :${info.serverPort}` : ""}`
+          : "Opened live preview in browser";
         notify({ title: "Markdown Preview", body: detail, level: "success", timeout: 2500 });
       } catch (err) {
         notify({

@@ -229,73 +229,113 @@ explorer.exe "shell:::{26EE0668-A00A-44D7-9371-BEB064C98683}\0\::{8E908FC9-BECC-
 
 ### 3. 公開フォルダを `%USERPROFILE%\Videos\share` のみに絞る
 
-既定では「ビデオ」ライブラリに `%USERPROFILE%\Videos` 全体が登録されており、`Captures` や `NVIDIA` 等も公開されてしまう。`share` フォルダを作成し、「ビデオ」ライブラリの対象を `share` のみに差し替える（元の `Videos` フォルダや録画保存先には影響しない）。
+既定では「ビデオ」ライブラリに `%USERPROFILE%\Videos` 全体が登録されており、`Captures` や `NVIDIA` 等も公開されてしまう。また、**「ピクチャ」「ミュージック」ライブラリ配下にある動画ファイル（カメラ撮影の `.MP4` 等）もまとめて「動画」として公開される**仕様のため、以下の3つをまとめて調整する（実体フォルダや録画・写真取り込み先には影響しない）。
 
-- GUI の場合: エクスプローラーの「ライブラリ → ビデオ」のプロパティ（または Windows Media Player Legacy の「整理 → ライブラリの管理 → ビデオ」）で `Videos` を削除し、`Videos\share` を追加する
-- PowerShell の場合（一般ユーザー権限で実行可）:
-  ```powershell
-  $videosDir = Join-Path $env:USERPROFILE "Videos"
-  $shareDir  = Join-Path $videosDir "share"
-  New-Item -ItemType Directory -Path $shareDir -Force | Out-Null
+- 「ビデオ」ライブラリ: `%USERPROFILE%\Videos` を外し、`%USERPROFILE%\Videos\share` のみ登録
+- 「ピクチャ」ライブラリ: `%USERPROFILE%\Pictures` を外す
+- 「ミュージック」ライブラリ: `%USERPROFILE%\Music` を外す
 
-  Add-Type -TypeDefinition @"
-  using System;
-  using System.Runtime.InteropServices;
+GUI の場合はエクスプローラーの「ライブラリ → ビデオ / ピクチャ / ミュージック」のプロパティ（または Windows Media Player Legacy の「整理 → ライブラリの管理」）から変更できる。
 
-  public static class ShellLibHelper {
-      [ComImport, Guid("43826d1e-e718-42ee-bc55-a1e261c37bfe"), InterfaceType(ComInterfaceType.InterfaceIsIUnknown)]
-      interface IShellItem { }
+PowerShell で一括設定する場合（一般ユーザー権限で実行可）:
 
-      [ComImport, Guid("11a66efa-382e-451a-9234-1e0e12ef3085"), InterfaceType(ComInterfaceType.InterfaceIsIUnknown)]
-      interface IShellLibrary {
-          void LoadLibraryFromItem(IShellItem psiLibrary, uint grfMode);
-          void LoadLibraryFromKnownFolder(ref Guid kfidLibrary, uint grfMode);
-          void AddFolder(IShellItem psiLocation);
-          void RemoveFolder(IShellItem psiLocation);
-          void GetFolders(int lff, ref Guid riid, out IntPtr ppv);
-          void ResolveFolder(IShellItem psiFolderToResolve, uint dwTimeout, ref Guid riid, out IntPtr ppv);
-          void GetDefaultSaveFolder(int dsft, ref Guid riid, out IntPtr ppv);
-          void SetDefaultSaveFolder(int dsft, IShellItem psi);
-          void GetOptions(out int plofOptions);
-          void SetOptions(int lofMask, int lofOptions);
-          void GetFolderType(out Guid pftid);
-          void SetFolderType(ref Guid ftid);
-          void GetIcon([MarshalAs(UnmanagedType.LPWStr)] out string ppszIcon);
-          void SetIcon([MarshalAs(UnmanagedType.LPWStr)] string pszIcon);
-          void Commit();
-          void Save(IShellItem psiFolderToSaveIn, [MarshalAs(UnmanagedType.LPWStr)] string pszLibraryName, int lsf, out IShellItem ppsiSavedTo);
-          void SaveInKnownFolder(ref Guid kfidToSaveIn, [MarshalAs(UnmanagedType.LPWStr)] string pszLibraryName, int lsf, out IShellItem ppsiSavedTo);
-      }
+```powershell
+$videosDir   = Join-Path $env:USERPROFILE "Videos"
+$shareDir    = Join-Path $videosDir "share"
+$picturesDir = Join-Path $env:USERPROFILE "Pictures"
+$musicDir    = Join-Path $env:USERPROFILE "Music"
+New-Item -ItemType Directory -Path $shareDir -Force | Out-Null
 
-      [ComImport, Guid("d9b3211d-e57f-4426-aaef-30a806add397")]
-      class ShellLibrary { }
+Add-Type -TypeDefinition @"
+using System;
+using System.Runtime.InteropServices;
 
-      [DllImport("shell32.dll", CharSet = CharSet.Unicode, PreserveSig = false)]
-      static extern void SHCreateItemFromParsingName(string pszPath, IntPtr pbc, ref Guid riid, out IShellItem ppv);
+public static class ShellLibHelper {
+    [ComImport, Guid("43826d1e-e718-42ee-bc55-a1e261c37bfe"), InterfaceType(ComInterfaceType.InterfaceIsIUnknown)]
+    interface IShellItem { }
 
-      public static void SetVideosLibraryOnly(string oldPath, string newPath) {
-          var lib = (IShellLibrary)new ShellLibrary();
-          Guid kfidVideosLib = new Guid("491e922f-5643-4af4-a7eb-4e7a138d8174");
-          Guid iidShellItem = new Guid("43826d1e-e718-42ee-bc55-a1e261c37bfe");
-          lib.LoadLibraryFromKnownFolder(ref kfidVideosLib, 2); // STGM_READWRITE
-          IShellItem newItem, oldItem;
-          SHCreateItemFromParsingName(newPath, IntPtr.Zero, ref iidShellItem, out newItem);
-          SHCreateItemFromParsingName(oldPath, IntPtr.Zero, ref iidShellItem, out oldItem);
-          lib.AddFolder(newItem);
-          lib.SetDefaultSaveFolder(1, newItem); // DSFT_DETECT
-          lib.RemoveFolder(oldItem);
-          lib.Commit();
-      }
-  }
-  "@
-  [ShellLibHelper]::SetVideosLibraryOnly($videosDir, $shareDir)
-  ```
+    [ComImport, Guid("11a66efa-382e-451a-9234-1e0e12ef3085"), InterfaceType(ComInterfaceType.InterfaceIsIUnknown)]
+    interface IShellLibrary {
+        void LoadLibraryFromItem(IShellItem psiLibrary, uint grfMode);
+        void LoadLibraryFromKnownFolder(ref Guid kfidLibrary, uint grfMode);
+        void AddFolder(IShellItem psiLocation);
+        void RemoveFolder(IShellItem psiLocation);
+        void GetFolders(int lff, ref Guid riid, out IntPtr ppv);
+        void ResolveFolder(IShellItem psiFolderToResolve, uint dwTimeout, ref Guid riid, out IntPtr ppv);
+        void GetDefaultSaveFolder(int dsft, ref Guid riid, out IntPtr ppv);
+        void SetDefaultSaveFolder(int dsft, IShellItem psi);
+        void GetOptions(out int plofOptions);
+        void SetOptions(int lofMask, int lofOptions);
+        void GetFolderType(out Guid pftid);
+        void SetFolderType(ref Guid ftid);
+        void GetIcon([MarshalAs(UnmanagedType.LPWStr)] out string ppszIcon);
+        void SetIcon([MarshalAs(UnmanagedType.LPWStr)] string pszIcon);
+        void Commit();
+        void Save(IShellItem psiFolderToSaveIn, [MarshalAs(UnmanagedType.LPWStr)] string pszLibraryName, int lsf, out IShellItem ppsiSavedTo);
+        void SaveInKnownFolder(ref Guid kfidToSaveIn, [MarshalAs(UnmanagedType.LPWStr)] string pszLibraryName, int lsf, out IShellItem ppsiSavedTo);
+    }
+
+    [ComImport, Guid("d9b3211d-e57f-4426-aaef-30a806add397")]
+    class ShellLibrary { }
+
+    [DllImport("shell32.dll", CharSet = CharSet.Unicode, PreserveSig = false)]
+    static extern void SHCreateItemFromParsingName(string pszPath, IntPtr pbc, ref Guid riid, out IShellItem ppv);
+
+    public static void SetVideosLibraryOnly(string oldPath, string newPath) {
+        var lib = (IShellLibrary)new ShellLibrary();
+        Guid kfidVideosLib = new Guid("491e922f-5643-4af4-a7eb-4e7a138d8174");
+        Guid iidShellItem = new Guid("43826d1e-e718-42ee-bc55-a1e261c37bfe");
+        lib.LoadLibraryFromKnownFolder(ref kfidVideosLib, 2); // STGM_READWRITE
+        IShellItem newItem, oldItem;
+        SHCreateItemFromParsingName(newPath, IntPtr.Zero, ref iidShellItem, out newItem);
+        SHCreateItemFromParsingName(oldPath, IntPtr.Zero, ref iidShellItem, out oldItem);
+        lib.AddFolder(newItem);
+        lib.SetDefaultSaveFolder(1, newItem); // DSFT_DETECT
+        lib.RemoveFolder(oldItem);
+        lib.Commit();
+    }
+
+    public static void RemoveFolderFromLibrary(string kfidGuid, string folderPath) {
+        var lib = (IShellLibrary)new ShellLibrary();
+        Guid kfid = new Guid(kfidGuid);
+        Guid iidShellItem = new Guid("43826d1e-e718-42ee-bc55-a1e261c37bfe");
+        lib.LoadLibraryFromKnownFolder(ref kfid, 2);
+        IShellItem item;
+        SHCreateItemFromParsingName(folderPath, IntPtr.Zero, ref iidShellItem, out item);
+        lib.RemoveFolder(item);
+        lib.Commit();
+    }
+}
+"@
+[ShellLibHelper]::SetVideosLibraryOnly($videosDir, $shareDir)
+[ShellLibHelper]::RemoveFolderFromLibrary("a990ae9f-a03b-4e80-94bc-9912d7504104", $picturesDir) # Pictures
+[ShellLibHelper]::RemoveFolderFromLibrary("2112ab0a-c86a-4ffe-a368-0de96e47012e", $musicDir)    # Music
+```
+
+### 4. キャッシュのリフレッシュ（変更前の動画がテレビに残る場合）
+
+すでに一度メディア ストリーミングを有効にしていた場合、古いファイル一覧がキャッシュ（`CurrentDatabase_*.wmdb`）に残る。管理者 PowerShell で DB をリセットしてサービスを再起動し、Windows Media Player Legacy を数秒起動して再スキャンさせる。
+
+```powershell
+# 1. DB 削除＋サービス再起動（管理者 PowerShell）
+Stop-Service WMPNetworkSvc -Force
+Get-Process wmplayer -ErrorAction SilentlyContinue | Stop-Process -Force
+Remove-Item "$env:LOCALAPPDATA\Microsoft\Media Player\CurrentDatabase_*.wmdb" -Force -ErrorAction SilentlyContinue
+Remove-Item "$env:LOCALAPPDATA\Microsoft\Media Player\wmpfolders.wmdb" -Force -ErrorAction SilentlyContinue
+Start-Service WMPNetworkSvc
+
+# 2. 再スキャン＆公開対象の確認（一般ユーザー PowerShell）
+$p = Start-Process "C:\Program Files (x86)\Windows Media Player\wmplayer.exe" -WindowStyle Minimized -PassThru
+Start-Sleep -Seconds 6
+if (!$p.HasExited) { $p.CloseMainWindow() | Out-Null }
+$wmp = New-Object -ComObject WMPlayer.OCX
+$videos = $wmp.mediaCollection.getByAttribute("MediaType", "video")
+0..($videos.count - 1) | ForEach-Object { $videos.item($_).sourceURL }
+```
 
 ### 補足
 
 - テレビ（REGZA）からは **「メディアプレーヤー → 動画」** で PC 名を選択して視聴する。
-- 既定では「ピクチャ」「ミュージック」ライブラリも同様に公開されるため、見せたくない場合はそれぞれのライブラリ設定を見直す。
-- ライブラリ変更後もテレビ側に古いフォルダがキャッシュで残る場合は、`WMPNetworkSvc` を再起動する（それでも残る場合は `%LOCALAPPDATA%\Microsoft\Media Player\CurrentDatabase_*.wmdb` を再構築する）。
 
 ## 初期化手順
 

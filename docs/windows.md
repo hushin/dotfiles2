@@ -195,6 +195,108 @@ chezmoi re-add C:\Users\n1\AppData\Local\Packages\Microsoft.WindowsTerminal_8wek
 
 - 設定 > ストレージ > ドライブを追加 で 外付け SSD 指定、デフォルトに設定
 
+## メディア ストリーミング（REGZA 向け DLNA 共有）
+
+Windows 標準のメディア ストリーミング（DLNA / `WMPNetworkSvc`）を使い、`%USERPROFILE%\Videos\share` 配下の動画だけを REGZA などのテレビに公開する手順。
+
+### 1. ネットワークプロファイルを「プライベート」にする
+
+「パブリック」のままだとファイアウォールでブロックされ、テレビから PC が見えない。
+
+- GUI: `Win + I` → ネットワークとインターネット → Wi-Fi（またはイーサネット）→ 接続中のネットワーク → **プライベート ネットワーク**
+- PowerShell（管理者）:
+  ```powershell
+  Set-NetConnectionProfile -InterfaceAlias "Wi-Fi" -NetworkCategory Private
+  ```
+
+### 2. メディア ストリーミングを有効にする
+
+スタートメニューから「メディア ストリーミング オプション」を開くか、以下を実行する。
+
+```powershell
+explorer.exe "shell:::{26EE0668-A00A-44D7-9371-BEB064C98683}\0\::{8E908FC9-BECC-40F6-915B-F4CA0E70D03D}\ShareMedia"
+```
+
+1. **「メディア ストリーミングを有効にする」** をクリック
+2. 対象機器が「許可」になっていることを確認して **「OK」**
+
+> [!NOTE]
+> サービスが無効・停止している場合は、管理者 PowerShell で起動しておく。
+> ```powershell
+> Set-Service WMPNetworkSvc -StartupType Automatic
+> Start-Service WMPNetworkSvc
+> ```
+
+### 3. 公開フォルダを `%USERPROFILE%\Videos\share` のみに絞る
+
+既定では「ビデオ」ライブラリに `%USERPROFILE%\Videos` 全体が登録されており、`Captures` や `NVIDIA` 等も公開されてしまう。`share` フォルダを作成し、「ビデオ」ライブラリの対象を `share` のみに差し替える（元の `Videos` フォルダや録画保存先には影響しない）。
+
+- GUI の場合: エクスプローラーの「ライブラリ → ビデオ」のプロパティ（または Windows Media Player Legacy の「整理 → ライブラリの管理 → ビデオ」）で `Videos` を削除し、`Videos\share` を追加する
+- PowerShell の場合（一般ユーザー権限で実行可）:
+  ```powershell
+  $videosDir = Join-Path $env:USERPROFILE "Videos"
+  $shareDir  = Join-Path $videosDir "share"
+  New-Item -ItemType Directory -Path $shareDir -Force | Out-Null
+
+  Add-Type -TypeDefinition @"
+  using System;
+  using System.Runtime.InteropServices;
+
+  public static class ShellLibHelper {
+      [ComImport, Guid("43826d1e-e718-42ee-bc55-a1e261c37bfe"), InterfaceType(ComInterfaceType.InterfaceIsIUnknown)]
+      interface IShellItem { }
+
+      [ComImport, Guid("11a66efa-382e-451a-9234-1e0e12ef3085"), InterfaceType(ComInterfaceType.InterfaceIsIUnknown)]
+      interface IShellLibrary {
+          void LoadLibraryFromItem(IShellItem psiLibrary, uint grfMode);
+          void LoadLibraryFromKnownFolder(ref Guid kfidLibrary, uint grfMode);
+          void AddFolder(IShellItem psiLocation);
+          void RemoveFolder(IShellItem psiLocation);
+          void GetFolders(int lff, ref Guid riid, out IntPtr ppv);
+          void ResolveFolder(IShellItem psiFolderToResolve, uint dwTimeout, ref Guid riid, out IntPtr ppv);
+          void GetDefaultSaveFolder(int dsft, ref Guid riid, out IntPtr ppv);
+          void SetDefaultSaveFolder(int dsft, IShellItem psi);
+          void GetOptions(out int plofOptions);
+          void SetOptions(int lofMask, int lofOptions);
+          void GetFolderType(out Guid pftid);
+          void SetFolderType(ref Guid ftid);
+          void GetIcon([MarshalAs(UnmanagedType.LPWStr)] out string ppszIcon);
+          void SetIcon([MarshalAs(UnmanagedType.LPWStr)] string pszIcon);
+          void Commit();
+          void Save(IShellItem psiFolderToSaveIn, [MarshalAs(UnmanagedType.LPWStr)] string pszLibraryName, int lsf, out IShellItem ppsiSavedTo);
+          void SaveInKnownFolder(ref Guid kfidToSaveIn, [MarshalAs(UnmanagedType.LPWStr)] string pszLibraryName, int lsf, out IShellItem ppsiSavedTo);
+      }
+
+      [ComImport, Guid("d9b3211d-e57f-4426-aaef-30a806add397")]
+      class ShellLibrary { }
+
+      [DllImport("shell32.dll", CharSet = CharSet.Unicode, PreserveSig = false)]
+      static extern void SHCreateItemFromParsingName(string pszPath, IntPtr pbc, ref Guid riid, out IShellItem ppv);
+
+      public static void SetVideosLibraryOnly(string oldPath, string newPath) {
+          var lib = (IShellLibrary)new ShellLibrary();
+          Guid kfidVideosLib = new Guid("491e922f-5643-4af4-a7eb-4e7a138d8174");
+          Guid iidShellItem = new Guid("43826d1e-e718-42ee-bc55-a1e261c37bfe");
+          lib.LoadLibraryFromKnownFolder(ref kfidVideosLib, 2); // STGM_READWRITE
+          IShellItem newItem, oldItem;
+          SHCreateItemFromParsingName(newPath, IntPtr.Zero, ref iidShellItem, out newItem);
+          SHCreateItemFromParsingName(oldPath, IntPtr.Zero, ref iidShellItem, out oldItem);
+          lib.AddFolder(newItem);
+          lib.SetDefaultSaveFolder(1, newItem); // DSFT_DETECT
+          lib.RemoveFolder(oldItem);
+          lib.Commit();
+      }
+  }
+  "@
+  [ShellLibHelper]::SetVideosLibraryOnly($videosDir, $shareDir)
+  ```
+
+### 補足
+
+- テレビ（REGZA）からは **「メディアプレーヤー → 動画」** で PC 名を選択して視聴する。
+- 既定では「ピクチャ」「ミュージック」ライブラリも同様に公開されるため、見せたくない場合はそれぞれのライブラリ設定を見直す。
+- ライブラリ変更後もテレビ側に古いフォルダがキャッシュで残る場合は、`WMPNetworkSvc` を再起動する（それでも残る場合は `%LOCALAPPDATA%\Microsoft\Media Player\CurrentDatabase_*.wmdb` を再構築する）。
+
 ## 初期化手順
 
 ### 事前準備

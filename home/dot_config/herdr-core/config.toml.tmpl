@@ -1,0 +1,5 @@
+{{- if eq .chezmoi.os "darwin" -}}
+shell = ["/opt/homebrew/bin/fish", "-l"]
+{{- else -}}
+shell = ["fish", "-l"]
+{{- end }}

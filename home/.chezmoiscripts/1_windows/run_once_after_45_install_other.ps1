@@ -36,3 +36,9 @@ if (-not (Get-Command gemini-api -ErrorAction SilentlyContinue)) {
     Write-Host "Installing gemini-api CLI..." -ForegroundColor Yellow
     irm https://raw.githubusercontent.com/google-gemini/gemini-api-cli/main/scripts/install.ps1 | iex
 }
+
+# herdr-core (hc)
+if (-not (Get-Command hc -ErrorAction SilentlyContinue)) {
+    Write-Host "Installing herdr-core (hc)..." -ForegroundColor Yellow
+    irm https://releases.herdr.dev/core/install.ps1 | iex
+}

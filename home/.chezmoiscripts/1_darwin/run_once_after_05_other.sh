@@ -43,3 +43,8 @@ if ! has "gemini-api"; then
     mkdir -p "$HOME/.local/bin"
     curl -fsSL https://raw.githubusercontent.com/google-gemini/gemini-api-cli/main/scripts/install.sh | GEMINI_INSTALL_DIR="$HOME/.local/bin" bash
 fi
+
+if ! has "hc"; then
+    echo "install herdr-core"
+    curl -fsSL https://releases.herdr.dev/core/install.sh | sh
+fi

@@ -102,6 +102,70 @@ Ubuntu のインストールが完了したら、WindowsTerminal の設定が変
 chezmoi re-add C:\Users\n1\AppData\Local\Packages\Microsoft.WindowsTerminal_8wekyb3d8bbwe\
 ```
 
+### LAN 内の別マシン（Mac 等）から WSL へ SSH 接続する
+
+前提:
+
+- `~/.wslconfig`（chezmoi: `home/dot_wslconfig`）で `networkingMode=mirrored` が有効になっていること（Windows と同じ LAN IP を共有するため `netsh portproxy` は不要）
+- `/etc/wsl.conf` で `systemd=true` が有効になっていること
+
+#### 1. WSL (Ubuntu) 側で `openssh-server` をインストール
+
+Ubuntu 24.04 + `systemd=true` では、インストール後に `ssh.socket` が自動でポート 22 の待ち受けを開始する。
+
+```sh
+sudo apt update && sudo apt install -y openssh-server
+sudo systemctl status ssh.socket
+```
+
+#### 2. Windows 側で Hyper-V ファイアウォールを開放（管理者 PowerShell）
+
+`networkingMode=mirrored` では通常の Windows ファイアウォールではなく **Hyper-V ファイアウォール** が WSL へのインバウンドを制御する。
+
+```powershell
+New-NetFirewallHyperVRule `
+  -Name "WSL-SSH-Inbound" `
+  -DisplayName "WSL SSH Inbound (TCP 22)" `
+  -Direction Inbound `
+  -VMCreatorId '{40E0AC32-46A5-438A-A0B2-2B479E8F2E90}' `
+  -Protocol TCP `
+  -LocalPorts 22 `
+  -Profiles Private `
+  -Action Allow
+```
+
+#### 3. 接続元（Mac 等）の SSH 設定と接続
+
+`~/.ssh/config` は chezmoi 管理で `conf.d/*.conf` を読み込む構成のため、ホスト定義は `~/.ssh/conf.d/` 配下に置く（例: `~/.ssh/conf.d/wsl.conf`）。
+接続先の WSL 内で接続元の 1Password SSH Agent を使うため `ForwardAgent yes` を付ける（macOS 側の `IdentityAgent` は `home/dot_ssh/global.conf.tmpl` で設定済み）。
+
+```sshconfig
+Host desk
+  HostName <WindowsのLAN IP または <ホスト名>.local>
+  User <WSLユーザー名>
+  ForwardAgent yes
+```
+
+公開鍵を登録して接続・Agent Forwarding を確認する。
+
+```sh
+# パスワード認証が有効な状態で公開鍵を登録
+ssh-copy-id desk
+
+# 接続確認
+ssh desk
+ssh-add -L
+ssh -T git@github.com
+```
+
+※ 鍵ログイン確認後、WSL 側で `~/.ssh` の権限（`chmod 700 ~/.ssh && chmod 600 ~/.ssh/authorized_keys`）を確認し、必要に応じてパスワード認証を無効化する。
+
+#### 補足
+
+- **`git push` 時の 1Password 認証の自動切替**: 通常（Windows から直接 WSL を開くとき）は `home/dot_config/git/config.tmpl` の `core.sshCommand = ssh.exe` で Windows 側の 1Password を使う。SSH 経由では `WSL_INTEROP` や Windows の `PATH` が引き継がれず `ssh.exe` が動かないため、`home/dot_config/fish/env.fish.tmpl` で `$SSH_CONNECTION` と `$SSH_AUTH_SOCK` が両方設定されているときだけ `GIT_SSH_COMMAND=ssh` に上書きし、転送された接続元の 1Password SSH Agent を使うようにしている（ローカルの WSL でも `gpg-agent-ssh.socket` により `$SSH_AUTH_SOCK` が設定されるため `$SSH_CONNECTION` も併せて判定している）
+- **WSL の起動状態**: Windows 再起動直後などで WSL が停止していると接続できない
+- **IP アドレス対策**: ルーターで DHCP 固定割当にするか、`<ホスト名>.local`（mDNS）や Tailscale 経由を利用する
+
 ## 手動インストール
 
 - [PC TV Plus](https://www.sony.jp/software/store/products/pctv-plus/)

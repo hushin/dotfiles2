@@ -315,20 +315,6 @@ ActivateOrRun(exeName, runCmd?) {
     }
 }
 
-; WindowsTerminal 切り替え
-RAlt & t::
-{
-    terminal := WinExist("ahk_class CASCADIA_HOSTING_WINDOW_CLASS")
-    if (terminal) {
-        if WinActive("ahk_id " terminal)
-            WinMinimize("ahk_id " terminal)
-        else
-            WinActivate("ahk_id " terminal)
-    }
-    else
-        Run("wt.exe")
-}
-
 ; RAlt + キー でアプリ切り替え
 RAlt & 1:: ActivateOrRun("1Password.exe")
 RAlt & 2:: ActivateOrRun("claude.exe", EnvGet("LocalAppData") "\AnthropicClaude\claude.exe")
@@ -338,7 +324,7 @@ RAlt & 5:: ActivateOrRun("LINE.exe", EnvGet("LocalAppData") "\LINE\bin\LineLaunc
 RAlt & c:: ActivateOrRun("chrome.exe")
 RAlt & v:: ActivateOrRun("Code.exe")
 RAlt & e:: ActivateOrRun("emacs.exe", EnvGet("ProgramFiles") "\Emacs\emacs-30.2\bin\runemacs.exe")
-RAlt & h:: ActivateOrRun("herdr-app.exe", EnvGet("LocalAppData") "\Programs\herdr-app\herdr-app.exe")
+RAlt & t:: ActivateOrRun("herdr-app.exe", EnvGet("LocalAppData") "\Programs\herdr-app\herdr-app.exe")
 
 #HotIf WinActive("ahk_exe (Code.exe|Code - Insiders.exe)")
 ; Ctrl + ` でターミナルを開くように設定しておく

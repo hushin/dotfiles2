@@ -64,11 +64,23 @@ export function resolveFocusedContext() {
 
   let agentKey = mapAgentKey(pane?.program?.key, pane?.app);
 
-  // If the focused pane is a shell, check if an agent lives in the same tab
   let targetTerminal = terminal;
   let targetCwd = cwd;
   let label = pane?.name || pane?.program?.name || "Focused Pane";
 
+  // If focused terminal is an agent (e.g. layout terminal block without pane)
+  if (agentKey === "auto" && terminal) {
+    const focusedAgent = allAgents.find((a) => a.address === terminal);
+    if (focusedAgent) {
+      agentKey = mapAgentKey(focusedAgent.program?.key, focusedAgent.app);
+      targetTerminal = focusedAgent.address;
+      const agentPane = allPanes.find((p) => p.pane === focusedAgent.pane);
+      if (!targetCwd && agentPane?.cwd) targetCwd = agentPane.cwd;
+      label = focusedAgent.pane_name || focusedAgent.program?.name || focusedAgent.address;
+    }
+  }
+
+  // If the focused pane is a shell, check if an agent lives in the same tab
   if (agentKey === "auto" && f?.tab) {
     const tabAgent = allAgents.find((a) => a.tab === f.tab);
     if (tabAgent) {

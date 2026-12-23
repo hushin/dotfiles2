@@ -80,6 +80,16 @@ function resolveTargetArgs() {
   let cwd = f?.cwd || pane?.cwd || null;
   let label = pane?.name || pane?.program?.name || "agent";
 
+  if (agentKey === "auto" && terminal) {
+    const focusedAgent = allAgents.find((a) => a.address === terminal);
+    if (focusedAgent) {
+      agentKey = mapAgentKey(focusedAgent.program?.key, focusedAgent.app);
+      const agentPane = allPanes.find((p) => p.pane === focusedAgent.pane);
+      if (!cwd && agentPane?.cwd) cwd = agentPane.cwd;
+      label = focusedAgent.pane_name || focusedAgent.program?.name || focusedAgent.address;
+    }
+  }
+
   if (agentKey === "auto" && f?.tab) {
     const tabAgent = allAgents.find((a) => a.tab === f.tab);
     if (tabAgent) {
@@ -118,7 +128,7 @@ export default class MdPreviewNow extends View {
           info = JSON.parse(res.stdout.trim());
         } catch {}
         const detail = info
-          ? `${(info.agent || "agent").toUpperCase()} · ${info.title}${info.hasMermaid ? " · Mermaid" : ""}${info.serverPort ? ` · :${info.serverPort}` : ""}`
+          ? `${(info.agent || "agent").toUpperCase()}${info.machine ? `@${info.machine}` : ""} · ${info.title}${info.hasMermaid ? " · Mermaid" : ""}${info.serverPort ? ` · :${info.serverPort}` : ""}`
           : "Opened live preview in browser";
         notify({ title: "Markdown Preview", body: detail, level: "success", timeout: 2500 });
       } catch (err) {

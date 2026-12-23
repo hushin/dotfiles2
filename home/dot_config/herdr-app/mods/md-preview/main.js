@@ -138,7 +138,7 @@ export default class MdPreviewPicker extends View {
     const filteredSessions = this.sessions.filter(
       (s) =>
         !q ||
-        [s.agent, s.title, s.cwd, s.preview, s.model, s.hasMermaid ? "mermaid" : ""]
+        [s.agent, s.machine || "", s.title, s.cwd, s.preview, s.model, s.hasMermaid ? "mermaid" : ""]
           .join(" ")
           .toLowerCase()
           .includes(q),
@@ -269,7 +269,7 @@ export default class MdPreviewPicker extends View {
       info = JSON.parse(res.stdout.trim());
     } catch {}
     const detail = info
-      ? `${(info.agent || "agent").toUpperCase()} · ${info.title}${info.hasMermaid ? " · Mermaid" : ""}${info.serverPort ? ` · :${info.serverPort}` : ""}`
+      ? `${(info.agent || "agent").toUpperCase()}${info.machine ? `@${info.machine}` : ""} · ${info.title}${info.hasMermaid ? " · Mermaid" : ""}${info.serverPort ? ` · :${info.serverPort}` : ""}`
       : "Opened live preview in browser";
     notify({ title: "Markdown Preview", body: detail, level: "success", timeout: 2500 });
     this.close();
@@ -450,6 +450,20 @@ export default class MdPreviewPicker extends View {
                   .gap(6)
                   .items_center()
                   .child(div().flex_1().truncate().text_color(t.foreground).child(s.title))
+                  .when(Boolean(s.machine), (el) =>
+                    el.child(
+                      div()
+                        .flex_none()
+                        .px(5)
+                        .py(1)
+                        .rounded(4)
+                        .bg(t.ansi4 + "24")
+                        .text_size(10)
+                        .font_semibold()
+                        .text_color(t.ansi4)
+                        .child(s.machine),
+                    ),
+                  )
                   .when(s.hasMermaid, (el) =>
                     el.child(
                       div()

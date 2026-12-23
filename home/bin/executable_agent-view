@@ -45,6 +45,17 @@ SERVER_LOG_PATH = DEFAULT_OUT_DIR / "server.log"
 
 _PARSE_CACHE: dict[str, tuple[int, int, str, Any]] = {}
 _PARSE_CACHE_LOCK = threading.Lock()
+_AGY_HISTORY_CACHE: dict[str, tuple[int, int, dict[str, str]]] = {}
+_AGY_HISTORY_LOCK = threading.Lock()
+_WSL_ROOTS_CACHE: tuple[float, bool, list["SessionRoot"]] | None = None
+_WSL_ROOTS_LOCK = threading.Lock()
+_WSL_ROOTS_TTL_SEC = 30.0
+_WSL_SKIP_DISTROS = {
+    "docker-desktop",
+    "docker-desktop-data",
+    "rancher-desktop",
+    "rancher-desktop-data",
+}
 
 
 class AgentViewError(Exception):
@@ -78,6 +89,7 @@ class ConversationData:
     title: str
     source_path: str
     cwd: str = ""
+    machine: str = ""
     messages: list[Message] = field(default_factory=list)
     is_single_doc: bool = False
 
@@ -90,6 +102,16 @@ class SessionCandidate:
     mtime: float
     cwd: str = ""
     title: str = ""
+    machine: str = ""
+    wsl_distro: str = ""
+
+
+@dataclass(frozen=True)
+class SessionRoot:
+    home: Path
+    machine: str = ""  # "" for local; herdr machine name (e.g. "wsl") or distro for WSL
+    wsl_distro: str = ""
+    linux_home: str = ""
 
 
 def configure_stdio() -> None:
@@ -104,12 +126,36 @@ def configure_stdio() -> None:
                 pass
 
 
+def detect_path_wsl_distro(p: str | Path | None) -> str:
+    if not p:
+        return ""
+    s = str(p).strip().replace("\\", "/")
+    m = re.match(r"^//wsl(?:\.localhost|\$)/([^/]+)(?:/.*)?$", s, re.IGNORECASE)
+    return m.group(1) if m else ""
+
+
+def extract_terminal_machine(terminal: str | None) -> str | None:
+    """Return machine name ('wsl') for 'wsl/t1', '' for local 't13', or None if unset."""
+    if not terminal:
+        return None
+    s = terminal.strip()
+    if not s:
+        return None
+    if "/" in s:
+        return s.split("/", 1)[0].strip()
+    return ""
+
+
 def normalize_path_str(p: str | None) -> str:
     if not p:
         return ""
     s = p.strip().replace("\\", "/")
     while len(s) > 1 and s.endswith("/"):
         s = s[:-1]
+    # Normalize Windows WSL UNC paths (\\wsl.localhost\<distro>\home\... -> /home/...)
+    m_wsl = re.match(r"^//wsl(?:\.localhost|\$)/[^/]+(/.*)?$", s, re.IGNORECASE)
+    if m_wsl:
+        s = m_wsl.group(1) or "/"
     # Convert Git Bash /c/Users/... to c:/Users/...
     m = re.match(r"^/([a-zA-Z])(/.*)?$", s)
     if m and sys.platform == "win32":
@@ -280,6 +326,45 @@ def parse_pi_session(path: Path) -> ConversationData:
     )
 
 
+def load_agy_workspace_map(app_dir: Path) -> dict[str, str]:
+    """Read antigravity-cli history.jsonl and map conversationId -> workspace."""
+    hist_path = app_dir / "history.jsonl"
+    try:
+        st = hist_path.stat()
+    except OSError:
+        return {}
+
+    cache_key = str(hist_path)
+    with _AGY_HISTORY_LOCK:
+        cached = _AGY_HISTORY_CACHE.get(cache_key)
+        if cached and cached[0] == st.st_mtime_ns and cached[1] == st.st_size:
+            return cached[2]
+
+    mapping: dict[str, str] = {}
+    try:
+        with hist_path.open("r", encoding="utf-8", errors="replace") as fp:
+            for line in fp:
+                line = line.strip()
+                if not line:
+                    continue
+                try:
+                    d = json.loads(line)
+                except json.JSONDecodeError:
+                    continue
+                cid = d.get("conversationId")
+                ws = d.get("workspace")
+                if isinstance(cid, str) and cid and isinstance(ws, str) and ws.strip():
+                    mapping[cid] = ws.strip()
+    except OSError:
+        return {}
+
+    with _AGY_HISTORY_LOCK:
+        if len(_AGY_HISTORY_CACHE) > 16:
+            _AGY_HISTORY_CACHE.clear()
+        _AGY_HISTORY_CACHE[cache_key] = (st.st_mtime_ns, st.st_size, mapping)
+    return mapping
+
+
 def parse_agy_session(path: Path, conv_id: str = "", title: str = "") -> ConversationData:
     if not conv_id:
         # .../<conv_id>/.system_generated/logs/transcript_full.jsonl
@@ -335,6 +420,15 @@ def parse_agy_session(path: Path, conv_id: str = "", title: str = "") -> Convers
                         is_intermediate=has_tools,
                     )
                 )
+
+    if not cwd and conv_id:
+        try:
+            app_dir = path.resolve().parent.parent.parent.parent.parent
+            ws_map = load_agy_workspace_map(app_dir)
+            if conv_id in ws_map:
+                cwd = ws_map[conv_id]
+        except Exception:
+            pass
 
     if not title:
         for msg in messages:
@@ -593,17 +687,21 @@ def detect_jsonl_agent(path: Path) -> str:
     return "pi"
 
 
-def parse_session_file(path: Path, agent_hint: str = "auto") -> ConversationData:
+def parse_session_file(path: Path, agent_hint: str = "auto", machine: str | None = None) -> ConversationData:
     agent = normalize_agent_name(agent_hint)
     if agent == "auto":
         agent = detect_jsonl_agent(path)
+    resolved_machine = machine if machine is not None else detect_path_machine(path)
     try:
         st = path.stat()
         cache_key = str(path)
         with _PARSE_CACHE_LOCK:
             cached = _PARSE_CACHE.get(cache_key)
             if cached and cached[0] == st.st_mtime_ns and cached[1] == st.st_size and cached[2] == agent:
-                return cached[3]
+                conv = cached[3]
+                if resolved_machine and not conv.machine:
+                    conv.machine = resolved_machine
+                return conv
     except OSError:
         st = None
 
@@ -617,6 +715,9 @@ def parse_session_file(path: Path, agent_hint: str = "auto") -> ConversationData
         conv = parse_codex_session(path)
     else:
         conv = parse_pi_session(path)
+
+    if resolved_machine:
+        conv.machine = resolved_machine
 
     if st is not None:
         with _PARSE_CACHE_LOCK:
@@ -730,8 +831,10 @@ def quick_peek_codex(path: Path) -> tuple[str, str, str]:
     return conv_id, cwd, title
 
 
-def quick_peek_agy(path: Path, conv_id: str) -> tuple[str, str, str]:
-    cwd = ""
+def quick_peek_agy(
+    path: Path, conv_id: str, workspace_map: dict[str, str] | None = None
+) -> tuple[str, str, str]:
+    cwd = workspace_map.get(conv_id, "") if workspace_map else ""
     title = ""
     cwd_re = re.compile(
         r"(?:command working directory|working directory|cwd|workspace)[:\s]+([^\r\n]+)",
@@ -769,14 +872,394 @@ def quick_peek_agy(path: Path, conv_id: str) -> tuple[str, str, str]:
     return conv_id, cwd, title
 
 
-def collect_session_candidates(agent_filter: str = "auto", per_agent_limit: int = 40) -> list[SessionCandidate]:
-    agent = normalize_agent_name(agent_filter)
-    agents_to_scan = ["pi", "agy", "claude", "codex"] if agent == "auto" else [agent]
-    results: list[SessionCandidate] = []
+# ---------------------------------------------------------------------------
+# WSL session root discovery (Windows host -> \\wsl.localhost\<distro>\...)
+# ---------------------------------------------------------------------------
 
-    if "pi" in agents_to_scan and PI_SESSIONS_DIR.is_dir():
+def _read_wsl_registry_distros() -> tuple[str, dict[str, int]]:
+    """Return (default_distro_name, {distro_name: default_uid}) from HKCU Lxss registry."""
+    if sys.platform != "win32":
+        return "", {}
+    try:
+        import winreg  # type: ignore[import-not-found]
+    except Exception:
+        return "", {}
+
+    default_guid = ""
+    distros: dict[str, int] = {}
+    guid_to_name: dict[str, str] = {}
+    try:
+        with winreg.OpenKey(
+            winreg.HKEY_CURRENT_USER, r"Software\Microsoft\Windows\CurrentVersion\Lxss"
+        ) as key:
+            try:
+                val, _ = winreg.QueryValueEx(key, "DefaultDistribution")
+                if isinstance(val, str):
+                    default_guid = val.strip().lower()
+            except OSError:
+                pass
+            idx = 0
+            while True:
+                try:
+                    sub = winreg.EnumKey(key, idx)
+                    idx += 1
+                except OSError:
+                    break
+                try:
+                    with winreg.OpenKey(key, sub) as sk:
+                        name, _ = winreg.QueryValueEx(sk, "DistributionName")
+                        if not isinstance(name, str) or not name.strip():
+                            continue
+                        dname = name.strip()
+                        try:
+                            uid_val, _ = winreg.QueryValueEx(sk, "DefaultUid")
+                            uid = int(uid_val)
+                        except (OSError, ValueError, TypeError):
+                            uid = 1000
+                        distros[dname] = uid
+                        guid_to_name[sub.strip().lower()] = dname
+                except OSError:
+                    continue
+    except OSError:
+        pass
+
+    return guid_to_name.get(default_guid, ""), distros
+
+
+def _parse_wsl_distro_from_target(target: str) -> tuple[bool, str]:
+    """Return (is_wsl_target, distro_name_or_empty) from an `hc machine ls` target string."""
+    if not target:
+        return False, ""
+    if not re.search(r"(?:^|[\s\\\"'/])wsl(?:\.exe)?(?:[\s\"']|$)", target, re.IGNORECASE):
+        return False, ""
+    m = re.search(
+        r"(?:^|\s)(?:-d|--distribution)(?:\s+|=)(?:\"([^\"]+)\"|'([^']+)'|(\S+))",
+        target,
+        re.IGNORECASE,
+    )
+    if m:
+        distro = (m.group(1) or m.group(2) or m.group(3) or "").strip()
+        return True, distro
+    return True, ""
+
+
+def _list_hc_wsl_machines(default_distro: str) -> list[tuple[str, str, bool]]:
+    """Return [(machine_name, distro_name, is_connected)] from `hc machine ls --json`."""
+    hc_bin = find_hc_bin()
+    if not hc_bin:
+        return []
+    try:
+        res = subprocess.run(
+            [hc_bin, "machine", "ls", "--json"],
+            capture_output=True,
+            text=True,
+            encoding="utf-8",
+            errors="replace",
+            timeout=2.5,
+            check=False,
+            **_subprocess_no_window_kwargs(),
+        )
+        if res.returncode != 0:
+            return []
+        data = json.loads(res.stdout or "{}")
+    except Exception:
+        return []
+
+    machines = data.get("machines")
+    if not isinstance(machines, list):
+        return []
+
+    out: list[tuple[str, str, bool]] = []
+    for m in machines:
+        if not isinstance(m, dict):
+            continue
+        name = str(m.get("name") or "").strip()
+        target = str(m.get("target") or "").strip()
+        state = str(m.get("state") or "").strip().lower()
+        is_wsl, distro = _parse_wsl_distro_from_target(target)
+        if not is_wsl:
+            continue
+        distro = distro or default_distro
+        if name and distro:
+            out.append((name, distro, state == "connected"))
+    return out
+
+
+def _list_running_wsl_distros() -> list[str]:
+    if sys.platform != "win32":
+        return []
+    wsl_bin = shutil.which("wsl.exe") or shutil.which("wsl")
+    if not wsl_bin:
+        return []
+    env = dict(os.environ, WSL_UTF8="1")
+    try:
+        res = subprocess.run(
+            [wsl_bin, "-l", "-q", "--running"],
+            capture_output=True,
+            text=True,
+            encoding="utf-8",
+            errors="replace",
+            timeout=2.5,
+            check=False,
+            env=env,
+            **_subprocess_no_window_kwargs(),
+        )
+        if res.returncode != 0:
+            return []
+        out: list[str] = []
+        for raw in res.stdout.splitlines():
+            name = raw.replace("\x00", "").strip()
+            if name and name.lower() not in _WSL_SKIP_DISTROS:
+                out.append(name)
+        return out
+    except Exception:
+        return []
+
+
+def _parse_wsl_conf_default_user(unc_root: Path) -> str:
+    conf = unc_root / "etc" / "wsl.conf"
+    try:
+        if not conf.is_file():
+            return ""
+        in_user = False
+        for raw in conf.read_text(encoding="utf-8", errors="replace").splitlines():
+            line = raw.split("#", 1)[0].split(";", 1)[0].strip()
+            if not line:
+                continue
+            if line.startswith("[") and line.endswith("]"):
+                in_user = line[1:-1].strip().lower() == "user"
+                continue
+            if in_user and "=" in line:
+                k, v = line.split("=", 1)
+                if k.strip().lower() == "default":
+                    return v.strip().strip("\"'")
+    except OSError:
+        pass
+    return ""
+
+
+def _resolve_wsl_unc_home(distro: str, default_uid: int = 1000) -> tuple[Path | None, str]:
+    """Resolve (Path(r'\\\\wsl.localhost\\<distro>\\home\\<user>'), '/home/<user>')."""
+    unc_root: Path | None = None
+    for prefix in ("wsl.localhost", "wsl$"):
+        cand = Path(f"\\\\{prefix}\\{distro}")
+        try:
+            if cand.is_dir():
+                unc_root = cand
+                break
+        except OSError:
+            continue
+    if unc_root is None:
+        return None, ""
+
+    default_user = _parse_wsl_conf_default_user(unc_root)
+    linux_home = ""
+    passwd = unc_root / "etc" / "passwd"
+    try:
+        if passwd.is_file():
+            by_user: dict[str, str] = {}
+            by_uid: dict[int, str] = {}
+            for line in passwd.read_text(encoding="utf-8", errors="replace").splitlines():
+                parts = line.split(":")
+                if len(parts) < 6:
+                    continue
+                uname, uid_str, hdir = parts[0], parts[2], parts[5]
+                if hdir:
+                    by_user[uname] = hdir
+                    try:
+                        by_uid[int(uid_str)] = hdir
+                    except ValueError:
+                        pass
+            if default_user and default_user in by_user:
+                linux_home = by_user[default_user]
+            elif default_uid in by_uid:
+                linux_home = by_uid[default_uid]
+    except OSError:
+        pass
+
+    if not linux_home:
+        home_parent = unc_root / "home"
+        try:
+            if home_parent.is_dir():
+                subdirs = [
+                    d.name
+                    for d in home_parent.iterdir()
+                    if d.is_dir() and d.name not in ("lost+found",)
+                ]
+                if len(subdirs) == 1:
+                    linux_home = f"/home/{subdirs[0]}"
+        except OSError:
+            pass
+
+    if not linux_home:
+        wsl_bin = shutil.which("wsl.exe") or shutil.which("wsl")
+        if wsl_bin:
+            try:
+                res = subprocess.run(
+                    [wsl_bin, "-d", distro, "-e", "sh", "-c", 'printf %s "$HOME"'],
+                    capture_output=True,
+                    text=True,
+                    encoding="utf-8",
+                    errors="replace",
+                    timeout=3.0,
+                    check=False,
+                    **_subprocess_no_window_kwargs(),
+                )
+                if res.returncode == 0 and res.stdout.strip().startswith("/"):
+                    linux_home = res.stdout.strip()
+            except Exception:
+                pass
+
+    if not linux_home:
+        return None, ""
+
+    rel = linux_home.lstrip("/")
+    unc_home = unc_root / rel if rel else unc_root
+    try:
+        if unc_home.is_dir():
+            return unc_home, linux_home
+    except OSError:
+        pass
+    return None, ""
+
+
+def discover_session_roots(include_stopped: bool = False) -> list[SessionRoot]:
+    local_root = SessionRoot(home=HOME, machine="", wsl_distro="", linux_home="")
+    if sys.platform != "win32" or os.environ.get("AGENT_VIEW_NO_WSL") == "1":
+        return [local_root]
+
+    now = time.monotonic()
+    with _WSL_ROOTS_LOCK:
+        if (
+            _WSL_ROOTS_CACHE is not None
+            and (now - _WSL_ROOTS_CACHE[0]) < _WSL_ROOTS_TTL_SEC
+            and (_WSL_ROOTS_CACHE[1] or not include_stopped)
+        ):
+            return list(_WSL_ROOTS_CACHE[2])
+
+    default_distro, reg_distros = _read_wsl_registry_distros()
+    hc_machines = _list_hc_wsl_machines(default_distro)
+    running_distros = _list_running_wsl_distros()
+
+    # Map lowercase distro -> (canonical_distro_name, machine_name, active)
+    ordered_distros: list[str] = []
+    distro_machine: dict[str, str] = {}
+    distro_canonical: dict[str, str] = {}
+
+    def _register(dname: str, mname: str | None = None) -> None:
+        key = dname.lower()
+        if key in _WSL_SKIP_DISTROS:
+            return
+        if key not in distro_canonical:
+            distro_canonical[key] = dname
+            ordered_distros.append(key)
+        if mname and key not in distro_machine:
+            distro_machine[key] = mname
+
+    for mname, dname, connected in hc_machines:
+        if connected or include_stopped:
+            _register(dname, mname)
+
+    for dname in running_distros:
+        _register(dname)
+
+    if include_stopped:
+        for dname in reg_distros:
+            _register(dname)
+
+    roots: list[SessionRoot] = [local_root]
+    reg_uid_lower = {k.lower(): v for k, v in reg_distros.items()}
+    for key in ordered_distros:
+        dname = distro_canonical[key]
+        uid = reg_uid_lower.get(key, 1000)
+        unc_home, linux_home = _resolve_wsl_unc_home(dname, default_uid=uid)
+        if unc_home is None:
+            continue
+        mname = distro_machine.get(key) or (f"wsl:{dname}" if len(ordered_distros) > 1 else "wsl")
+        roots.append(
+            SessionRoot(
+                home=unc_home,
+                machine=mname,
+                wsl_distro=dname,
+                linux_home=linux_home,
+            )
+        )
+
+    with _WSL_ROOTS_LOCK:
+        globals()["_WSL_ROOTS_CACHE"] = (now, include_stopped, list(roots))
+    return roots
+
+
+def detect_path_machine(path: Path | str) -> str:
+    distro = detect_path_wsl_distro(path)
+    if not distro:
+        return ""
+    for root in discover_session_roots(include_stopped=False):
+        if root.wsl_distro and root.wsl_distro.lower() == distro.lower():
+            return root.machine
+    return f"wsl:{distro}"
+
+
+def infer_machine_from_cwd(cwd: str | None) -> str | None:
+    """Infer target machine filter from cwd on Windows ('', '<machine>', '__wsl__', or None)."""
+    if sys.platform != "win32" or not cwd:
+        return None
+    raw = cwd.strip()
+    if not raw:
+        return None
+    distro = detect_path_wsl_distro(raw)
+    if distro:
+        for root in discover_session_roots(include_stopped=True):
+            if root.wsl_distro and root.wsl_distro.lower() == distro.lower():
+                return root.machine
+        return "__wsl__"
+    # Windows drive path (C:\... or C:/...) or Git Bash (/c/...)
+    if re.match(r"^[a-zA-Z]:[\\/]", raw) or re.match(r"^/[a-zA-Z](?:/|$)", raw):
+        return ""
+    # POSIX path on Windows (e.g. /home/n1/..., /mnt/c/..., /root/...)
+    if raw.startswith("/"):
+        return "__wsl__"
+    return None
+
+
+def resolve_wsl_posix_target(target: str) -> Path | None:
+    """If on Windows and target is a POSIX file path (e.g. /home/n1/...), resolve via WSL UNC."""
+    if sys.platform != "win32" or not target.startswith("/"):
+        return None
+    if re.match(r"^/[a-zA-Z](?:/|$)", target):
+        return None
+    rel = target.lstrip("/")
+    for root in discover_session_roots(include_stopped=False):
+        if not root.wsl_distro:
+            continue
+        for prefix in ("wsl.localhost", "wsl$"):
+            cand = Path(f"\\\\{prefix}\\{root.wsl_distro}") / rel
+            try:
+                if cand.is_file():
+                    return cand
+            except OSError:
+                continue
+    return None
+
+
+def _collect_root_candidates(
+    root: SessionRoot,
+    agents_to_scan: list[str],
+    per_agent_limit: int,
+) -> list[SessionCandidate]:
+    results: list[SessionCandidate] = []
+    pi_dir = root.home / ".pi" / "agent" / "sessions"
+    claude_dir = root.home / ".claude" / "projects"
+    codex_dir = root.home / ".codex" / "sessions"
+    agy_brain_dir = (
+        AGY_BRAIN_DIR
+        if not root.wsl_distro
+        else (root.home / ".gemini" / "antigravity-cli" / "brain")
+    )
+
+    if "pi" in agents_to_scan and pi_dir.is_dir():
         files: list[tuple[float, Path]] = []
-        for p in PI_SESSIONS_DIR.glob("*/*.jsonl"):
+        for p in pi_dir.glob("*/*.jsonl"):
             try:
                 files.append((p.stat().st_mtime, p))
             except OSError:
@@ -784,35 +1267,49 @@ def collect_session_candidates(agent_filter: str = "auto", per_agent_limit: int 
         files.sort(key=lambda x: x[0], reverse=True)
         for mtime, p in files[:per_agent_limit]:
             cid, cwd, title = quick_peek_pi(p)
-            results.append(SessionCandidate("pi", cid, p, mtime, cwd, title))
+            results.append(
+                SessionCandidate("pi", cid, p, mtime, cwd, title, root.machine, root.wsl_distro)
+            )
 
-    if "agy" in agents_to_scan and AGY_BRAIN_DIR.is_dir():
-        files = []
-        for entry in AGY_BRAIN_DIR.iterdir():
-            if not entry.is_dir():
+    if "agy" in agents_to_scan and agy_brain_dir.is_dir():
+        ws_map = load_agy_workspace_map(agy_brain_dir.parent)
+        agy_files: list[tuple[float, Path, str]] = []
+        try:
+            entries = list(agy_brain_dir.iterdir())
+        except OSError:
+            entries = []
+        for entry in entries:
+            try:
+                if not entry.is_dir():
+                    continue
+            except OSError:
                 continue
             logs_dir = entry / ".system_generated" / "logs"
             tp = None
             for name in ("transcript_full.jsonl", "transcript.jsonl"):
                 cand = logs_dir / name
-                if cand.is_file():
-                    tp = cand
-                    break
+                try:
+                    if cand.is_file():
+                        tp = cand
+                        break
+                except OSError:
+                    continue
             if tp is None:
                 continue
             try:
-                files.append((tp.stat().st_mtime, tp, entry.name))  # type: ignore[arg-type]
+                agy_files.append((tp.stat().st_mtime, tp, entry.name))
             except OSError:
                 continue
-        files.sort(key=lambda x: x[0], reverse=True)
-        for item in files[:per_agent_limit]:
-            mtime, tp, cid = item  # type: ignore[misc]
-            cid, cwd, title = quick_peek_agy(tp, cid)
-            results.append(SessionCandidate("agy", cid, tp, mtime, cwd, title))
+        agy_files.sort(key=lambda x: x[0], reverse=True)
+        for mtime, tp, cid in agy_files[:per_agent_limit]:
+            cid, cwd, title = quick_peek_agy(tp, cid, workspace_map=ws_map)
+            results.append(
+                SessionCandidate("agy", cid, tp, mtime, cwd, title, root.machine, root.wsl_distro)
+            )
 
-    if "claude" in agents_to_scan and CLAUDE_PROJECTS_DIR.is_dir():
+    if "claude" in agents_to_scan and claude_dir.is_dir():
         files = []
-        for p in CLAUDE_PROJECTS_DIR.glob("*/*.jsonl"):
+        for p in claude_dir.glob("*/*.jsonl"):
             try:
                 files.append((p.stat().st_mtime, p))
             except OSError:
@@ -820,11 +1317,13 @@ def collect_session_candidates(agent_filter: str = "auto", per_agent_limit: int 
         files.sort(key=lambda x: x[0], reverse=True)
         for mtime, p in files[:per_agent_limit]:
             cid, cwd, title = quick_peek_claude(p)
-            results.append(SessionCandidate("claude", cid, p, mtime, cwd, title))
+            results.append(
+                SessionCandidate("claude", cid, p, mtime, cwd, title, root.machine, root.wsl_distro)
+            )
 
-    if "codex" in agents_to_scan and CODEX_SESSIONS_DIR.is_dir():
+    if "codex" in agents_to_scan and codex_dir.is_dir():
         files = []
-        for p in CODEX_SESSIONS_DIR.rglob("*.jsonl"):
+        for p in codex_dir.rglob("*.jsonl"):
             try:
                 files.append((p.stat().st_mtime, p))
             except OSError:
@@ -832,7 +1331,52 @@ def collect_session_candidates(agent_filter: str = "auto", per_agent_limit: int 
         files.sort(key=lambda x: x[0], reverse=True)
         for mtime, p in files[:per_agent_limit]:
             cid, cwd, title = quick_peek_codex(p)
-            results.append(SessionCandidate("codex", cid, p, mtime, cwd, title))
+            results.append(
+                SessionCandidate("codex", cid, p, mtime, cwd, title, root.machine, root.wsl_distro)
+            )
+
+    return results
+
+
+def collect_session_candidates(
+    agent_filter: str = "auto",
+    per_agent_limit: int = 40,
+    machine_filter: str | None = None,
+) -> list[SessionCandidate]:
+    agent = normalize_agent_name(agent_filter)
+    agents_to_scan = ["pi", "agy", "claude", "codex"] if agent == "auto" else [agent]
+
+    roots = discover_session_roots(include_stopped=False)
+    if machine_filter is not None:
+        if machine_filter == "":
+            selected = [r for r in roots if r.machine == ""]
+        elif machine_filter == "__wsl__":
+            selected = [r for r in roots if bool(r.wsl_distro)]
+        else:
+            selected = [
+                r
+                for r in roots
+                if r.machine.lower() == machine_filter.lower()
+                or (r.wsl_distro and r.wsl_distro.lower() == machine_filter.lower())
+            ]
+        # If explicitly targeting a non-local machine and no running WSL root matched, try stopped distros
+        if not selected and machine_filter != "" and sys.platform == "win32":
+            roots = discover_session_roots(include_stopped=True)
+            if machine_filter == "__wsl__":
+                selected = [r for r in roots if bool(r.wsl_distro)]
+            else:
+                selected = [
+                    r
+                    for r in roots
+                    if r.machine.lower() == machine_filter.lower()
+                    or (r.wsl_distro and r.wsl_distro.lower() == machine_filter.lower())
+                ]
+    else:
+        selected = roots
+
+    results: list[SessionCandidate] = []
+    for root in selected:
+        results.extend(_collect_root_candidates(root, agents_to_scan, per_agent_limit))
 
     results.sort(key=lambda c: c.mtime, reverse=True)
     return results
@@ -916,9 +1460,11 @@ def list_hc_terminals() -> list[dict[str, Any]]:
             continue
         raw_agent = str(t.get("agent") or "")
         agent_key = normalize_hc_agent(raw_agent)
+        addr = str(t.get("address") or "")
         out.append(
             {
-                "address": str(t.get("address") or ""),
+                "address": addr,
+                "machine": extract_terminal_machine(addr) or "",
                 "name": str(t.get("name") or ""),
                 "agent": raw_agent,
                 "agentKey": agent_key,
@@ -1079,7 +1625,15 @@ def choose_best_session(
     terminal_addr: str | None,
 ) -> ConversationData | None:
     agent = normalize_agent_name(agent_filter)
-    candidates = collect_session_candidates(agent_filter=agent, per_agent_limit=30)
+    target_machine = extract_terminal_machine(terminal_addr)
+    if target_machine is None:
+        target_machine = infer_machine_from_cwd(cwd)
+
+    candidates = collect_session_candidates(
+        agent_filter=agent,
+        per_agent_limit=30,
+        machine_filter=target_machine,
+    )
     if not candidates:
         return None
 
@@ -1110,7 +1664,7 @@ def choose_best_session(
 
     check_limit = 8 if screen_text else 5
     for cand in pool[:check_limit]:
-        conv = parse_session_file(cand.path, agent_hint=cand.agent)
+        conv = parse_session_file(cand.path, agent_hint=cand.agent, machine=cand.machine)
         if not any(m.role == "assistant" for m in conv.messages):
             continue
         overlap = score_terminal_overlap(screen_text, conv) if screen_text else 0
@@ -1135,6 +1689,7 @@ def build_terminal_fallback(address: str, cwd: str = "") -> ConversationData:
         title=f"Terminal {address}",
         source_path=f"hc://{address}",
         cwd=cwd,
+        machine=extract_terminal_machine(address) or "",
         messages=[Message(role="assistant", content=text)],
         is_single_doc=True,
     )
@@ -1157,7 +1712,7 @@ def list_sessions_json(agent_filter: str = "auto", cwd: str | None = None, limit
     for cand in candidates:
         if len(out) >= limit:
             break
-        conv = parse_session_file(cand.path, agent_hint=cand.agent)
+        conv = parse_session_file(cand.path, agent_hint=cand.agent, machine=cand.machine)
         asst_msgs = [m for m in conv.messages if m.role == "assistant"]
         if not asst_msgs:
             continue
@@ -1173,6 +1728,8 @@ def list_sessions_json(agent_filter: str = "auto", cwd: str | None = None, limit
                 "id": conv.conv_id,
                 "path": str(cand.path),
                 "cwd": conv.cwd,
+                "machine": cand.machine,
+                "wslDistro": cand.wsl_distro,
                 "title": conv.title,
                 "modified": datetime.fromtimestamp(cand.mtime).strftime("%Y-%m-%d %H:%M"),
                 "mtime": cand.mtime,
@@ -1197,6 +1754,7 @@ def resolve_target_params(
     terminal: str | None = None,
     screen_only: bool = False,
     allow_stdin: bool = False,
+    live_terminals: list[dict[str, Any]] | None = None,
 ) -> ConversationData:
     if screen_only:
         if not terminal:
@@ -1220,6 +1778,10 @@ def resolve_target_params(
     # 2. Explicit target (file path or session ID prefix)
     if target:
         target_path = Path(target).expanduser()
+        if not target_path.is_file():
+            wsl_path = resolve_wsl_posix_target(target)
+            if wsl_path is not None:
+                target_path = wsl_path
         if target_path.is_file():
             if target_path.suffix.lower() == ".jsonl":
                 return parse_session_file(target_path, agent_hint=agent)
@@ -1230,6 +1792,7 @@ def resolve_target_params(
                 title=target_path.name,
                 source_path=str(target_path.resolve()),
                 cwd=str(target_path.resolve().parent),
+                machine=detect_path_machine(target_path),
                 messages=[Message(role="assistant", content=text.strip())],
                 is_single_doc=True,
             )
@@ -1238,20 +1801,33 @@ def resolve_target_params(
         cands = collect_session_candidates(agent_filter=agent, per_agent_limit=60)
         matches = [c for c in cands if c.conv_id.startswith(target) or c.path.stem.startswith(target)]
         if len(matches) == 1:
-            return parse_session_file(matches[0].path, agent_hint=matches[0].agent)
+            return parse_session_file(matches[0].path, agent_hint=matches[0].agent, machine=matches[0].machine)
         if len(matches) > 1:
             ids = ", ".join(f"{m.agent}:{m.conv_id[:10]}" for m in matches[:5])
             raise AgentViewError(f"agent-view: ambiguous session prefix '{target}': {ids}")
         raise AgentViewError(f"agent-view: file or session not found: {target}")
 
-    # 3. Auto-resolve from agent / cwd / terminal
-    conv = choose_best_session(agent, cwd, terminal)
+    # 3. Enrich agent / cwd from live Herdr terminal when omitted
+    eff_agent = normalize_agent_name(agent)
+    eff_cwd = cwd or ""
+    if terminal and (eff_agent == "auto" or not eff_cwd):
+        terms = live_terminals if live_terminals is not None else list_hc_terminals()
+        for t in terms:
+            if t.get("address") == terminal:
+                if eff_agent == "auto" and t.get("agentKey"):
+                    eff_agent = t["agentKey"]
+                if not eff_cwd and t.get("cwd"):
+                    eff_cwd = t["cwd"]
+                break
+
+    # 4. Auto-resolve from agent / cwd / terminal
+    conv = choose_best_session(eff_agent, eff_cwd or None, terminal)
     if conv is not None:
         return conv
 
-    # 4. Fallback to terminal screen if terminal was given
+    # 5. Fallback to terminal screen if terminal was given
     if terminal:
-        return build_terminal_fallback(terminal, cwd=cwd or "")
+        return build_terminal_fallback(terminal, cwd=eff_cwd)
 
     raise AgentViewError("agent-view: no matching agent session with responses found")
 
@@ -1284,6 +1860,14 @@ def match_live_terminal(
 
     agent_terms = [t for t in terminals if t.get("agentKey") == conv.agent]
     if not agent_terms:
+        return None, ""
+
+    # Scope live terminal matching to the same machine (local '' vs 'wsl') when available
+    same_machine = [t for t in agent_terms if str(t.get("machine") or "") == conv.machine]
+    if same_machine:
+        agent_terms = same_machine
+    elif conv.machine or any(t.get("machine") for t in agent_terms):
+        # Do not auto-bind a WSL session to a Windows terminal or vice versa
         return None, ""
 
     if len(agent_terms) == 1:
@@ -1377,6 +1961,7 @@ def build_view_payload(
         terminal=terminal,
         screen_only=screen_only,
         allow_stdin=False,
+        live_terminals=live_terminals,
     )
     if not conv.messages:
         raise AgentViewError("agent-view: selected session has no text messages")
@@ -1410,6 +1995,7 @@ def build_view_payload(
         "title": conv.title,
         "sourcePath": conv.source_path,
         "cwd": conv.cwd,
+        "machine": conv.machine,
         "isSingleDoc": conv.is_single_doc,
         "initialMode": "single" if conv.is_single_doc else ("all" if mode == "all" else "single"),
         "selectedIndex": selected_idx,
@@ -1461,6 +2047,7 @@ def build_html(
         "title": conv.title,
         "sourcePath": conv.source_path,
         "cwd": conv.cwd,
+        "machine": conv.machine,
         "isSingleDoc": conv.is_single_doc,
         "initialMode": "single" if conv.is_single_doc else initial_mode,
         "selectedIndex": selected_idx,
@@ -2173,10 +2760,11 @@ def _run_cli(args: argparse.Namespace) -> None:
         if not items:
             print("No sessions found.")
             return
-        print(f"{'AGENT':<8} {'ID':<10} {'MODIFIED':<17} {'MMD':<4} {'TITLE'}")
+        print(f"{'AGENT':<12} {'ID':<10} {'MODIFIED':<17} {'MMD':<4} {'TITLE'}")
         for it in items:
             mmd = "yes" if it["hasMermaid"] else "-"
-            print(f"{it['agent']:<8} {it['id'][:8]:<10} {it['modified']:<17} {mmd:<4} {it['title']}")
+            agent_label = f"{it['agent']}@{it['machine']}" if it.get("machine") else it["agent"]
+            print(f"{agent_label:<12} {it['id'][:8]:<10} {it['modified']:<17} {mmd:<4} {it['title']}")
         return
 
     use_static = bool(args.static or args.out or args.target == "-" or args.raw)
@@ -2228,6 +2816,7 @@ def _run_cli(args: argparse.Namespace) -> None:
                 "convId": conv.conv_id,
                 "title": conv.title,
                 "cwd": conv.cwd,
+                "machine": conv.machine,
                 "sourcePath": conv.source_path,
                 "messageCount": len(conv.messages),
                 "selectedChars": len(selected_msg.content),
@@ -2267,6 +2856,7 @@ def _run_cli(args: argparse.Namespace) -> None:
             "convId": conv.conv_id,
             "title": conv.title,
             "cwd": conv.cwd,
+            "machine": conv.machine,
             "sourcePath": conv.source_path,
             "messageCount": len(conv.messages),
             "selectedChars": len(selected_msg.content),
@@ -4607,7 +5197,7 @@ HTML_TEMPLATE = r"""<!DOCTYPE html>
     // 3. Recent Sessions
     const recents = (sessionsCache.sessions || []).filter((s) => {
       if (!q) return true;
-      return [s.agent, s.title, s.cwd, s.preview, s.hasMermaid ? "mermaid" : ""]
+      return [s.agent, s.machine, s.title, s.cwd, s.preview, s.hasMermaid ? "mermaid" : ""]
         .join(" ")
         .toLowerCase()
         .includes(q);
@@ -4626,6 +5216,7 @@ HTML_TEMPLATE = r"""<!DOCTYPE html>
         btn.innerHTML =
           '<div class="sess-item-top">' +
           '<span class="mini-tag">' + escapeHtml(s.agent) + "</span>" +
+          (s.machine ? '<span class="mini-tag">' + escapeHtml(s.machine) + "</span>" : "") +
           '<span class="sess-item-title">' + escapeHtml(s.title) + "</span>" +
           (s.hasMermaid ? '<span class="mini-tag mmd">MMD</span>' : "") +
           "</div>" +
@@ -4849,7 +5440,11 @@ HTML_TEMPLATE = r"""<!DOCTYPE html>
           : data.serverMode && data.followMode === "terminal"
           ? "[" + (data.query.terminal || "live") + " 追従] "
           : "";
-      cwdBar.textContent = followTag + data.cwd + (data.loadedAt ? " · 読込 " + data.loadedAt : "");
+      const machineTag =
+        data.machine && !followTag.includes(data.machine + "/")
+          ? "[" + data.machine + "] "
+          : "";
+      cwdBar.textContent = followTag + machineTag + data.cwd + (data.loadedAt ? " · 読込 " + data.loadedAt : "");
       cwdBar.title = data.sourcePath || data.cwd;
       root.appendChild(cwdBar);
     }

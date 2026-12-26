@@ -51,6 +51,12 @@
         "~/ghq/github.com/hushin/notes/"
       "~/ghq/github.com/hushin/notes-work/"))))
 
+;; 家族用ノートリポジトリ（個人環境のみ。未 clone でもエラーにはしない）
+(defvar my/family-notes-directory
+  (when my/personal-environment
+    (file-name-as-directory
+     (expand-file-name "~/ghq/github.com/hushin/family-notes/"))))
+
 ;; `org' を使用していて、orgファイルを以下のデフォルトの場所に置きたくない場合は、
 ;; `org-directory' を変更してください。orgが読み込まれる前に設定する必要があります！
 (setq org-directory my/notes-directory)
@@ -165,6 +171,9 @@
 ;; ファイル操作関数
 (load! "lib/file-operations")
 
+;; 家族用ノート (family-notes) の閲覧・作成・編集補助
+(load! "lib/family-notes")
+
 ;; org-agenda 設定
 (load! "lib/org-agenda-config")
 
@@ -277,6 +286,7 @@ level 0 のノードはファイル先頭の :ID: を持つ org-roam 管理フ�
        ("L" "ReadItLater" entry (file+headline "gtd/read-it-later.org" "ReadItLater")
          "* TODO %? [[%:link][%:description]] \nCREATED: %U\n%i\n")
        ))
+  (my/family-notes-register-capture-templates)
 
 
   ;; journal

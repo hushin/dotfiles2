@@ -33,19 +33,50 @@
   "^\\*+ \\(?:[^ \t\n]+[ \t]+\\)?Archive[ \t]+:\\(?:[^ \t\n:]+:\\)*ARCHIVE:\\(?:[^ \t\n:]+:\\)*[ \t\r]*$"
   "入れ物見出しの候補を拾う正規表現。最終判定は `my/notes-archive--container-p'。")
 
+(defun my/notes-archive--normalize-path (path)
+  "PATH を絶対パス化し、Windows のドライブレターを小文字に揃える。"
+  (replace-regexp-in-string
+   "^\\([A-Za-z]\\):" #'downcase (expand-file-name path) t t))
+
 (defun my/notes-archive--notes-dir (&optional notes-dir)
   "NOTES-DIR（省略時は `org-directory'）を末尾スラッシュ付き絶対パスにする。"
   (file-name-as-directory (expand-file-name (or notes-dir org-directory))))
 
+(defun my/notes-archive--roots (&optional notes-dir)
+  "アーカイブ対象のノートリポジトリ一覧を返す。
+NOTES-DIR 指定時はその 1 つだけ。省略時は `org-directory' と `my/family-notes-directory'。"
+  (if notes-dir
+      (list (my/notes-archive--notes-dir notes-dir))
+    (let ((roots nil))
+      (dolist (candidate (list (bound-and-true-p org-directory)
+                               (bound-and-true-p my/family-notes-directory)))
+        (when (and (stringp candidate) (not (string-empty-p candidate)))
+          (let ((dir (file-name-as-directory (expand-file-name candidate))))
+            (unless (cl-find (my/notes-archive--normalize-path dir) roots
+                             :key #'my/notes-archive--normalize-path :test #'string=)
+              (push dir roots)))))
+      (nreverse roots))))
+
+(defun my/notes-archive--root-for (file &optional notes-dir)
+  "FILE が属するノートリポジトリのディレクトリを返す。無ければ nil。"
+  (when file
+    (let ((abs-norm (my/notes-archive--normalize-path file)))
+      (cl-find-if
+       (lambda (dir)
+         (string-prefix-p (file-name-as-directory (my/notes-archive--normalize-path dir))
+                          abs-norm))
+       (my/notes-archive--roots notes-dir)))))
+
 (defun my/notes-archive-file-for (file &optional notes-dir)
   "FILE のアーカイブファイルの絶対パスを返す。
-NOTES-DIR（省略時は `org-directory'）配下で `archives/' 配下でない *.org 以外は nil。"
+対象リポジトリ配下で `archives/' 配下でない *.org 以外は nil。"
   (when (and file (string-suffix-p ".org" file))
-    (let* ((dir (my/notes-archive--notes-dir notes-dir))
-           (abs (expand-file-name file))
-           (rel (and (string-prefix-p dir abs) (substring abs (length dir)))))
-      (when (and rel
-                 (not (string= rel ""))
+    (when-let* ((dir (my/notes-archive--root-for file notes-dir))
+                (dir-norm (file-name-as-directory (my/notes-archive--normalize-path dir)))
+                (abs-norm (my/notes-archive--normalize-path file))
+                (rel (and (string-prefix-p dir-norm abs-norm)
+                          (substring abs-norm (length dir-norm)))))
+      (when (and (not (string= rel ""))
                  (not (string-prefix-p (concat my/notes-archive--dir-name "/") rel)))
         (concat dir my/notes-archive--dir-name "/"
                 (substring rel 0 (- (length ".org"))) "_archive.org")))))
@@ -82,11 +113,11 @@ SOURCE-BUFFER は title の取得元。ARCHIVE-FILE を訪問するバッファ�
   "片付け中の notes ディレクトリ。nil なら `org-directory'。")
 
 (defun my/notes-archive--around-archive (orig &rest args)
-  "`org-archive-subtree' を包み、notes 配下ではアーカイブ先を初期化する。
-`ARCHIVE_FILE' は環境ごとに違う絶対パスではなく notes からの相対パスにする。"
-  (let* ((dir (my/notes-archive--notes-dir my/notes-archive--current-dir))
-         (file buffer-file-name)
-         (af (and file (my/notes-archive-file-for file dir))))
+  "`org-archive-subtree' を包み、notes / family-notes 配下ではアーカイブ先を初期化する。
+`ARCHIVE_FILE' は環境ごとに違う絶対パスではなく各リポジトリからの相対パスにする。"
+  (let* ((file buffer-file-name)
+         (dir (and file (my/notes-archive--root-for file my/notes-archive--current-dir)))
+         (af (and dir (my/notes-archive-file-for file dir))))
     (if (not af)
         (apply orig args)
       (when (string-prefix-p (concat af "::") org-archive-location)
@@ -218,28 +249,29 @@ CRLF が混在するファイルでは行末の CR のせいで org がタグを
 
 ;;;###autoload
 (defun my/notes-archive-flush-all (&optional notes-dir)
-  "NOTES-DIR（省略時 `org-directory'）配下の全入れ物を片付ける。
+  "対象リポジトリ（省略時は `org-directory' と `my/family-notes-directory'）配下の全入れ物を片付ける。
 処理したファイル数と移した件数を (FILES . COUNT) で返す。"
   (interactive)
-  (let* ((dir (my/notes-archive--notes-dir notes-dir))
-         (files 0)
-         (total 0))
-    (dolist (file (my/notes-archive--org-files dir))
-      (when (and (my/notes-archive-file-for file dir)
-                 (not (file-symlink-p file))
-                 (my/notes-archive--has-container-p file))
-        (let* ((af (my/notes-archive-file-for file dir))
-               (pre (find-buffer-visiting file))
-               (apre (find-buffer-visiting af))
-               (buf (or pre (find-file-noselect file))))
-          (unwind-protect
-              (let ((n (with-current-buffer buf
-                         (my/notes-archive-flush-buffer dir))))
-                (when (> n 0) (cl-incf files) (cl-incf total n)))
-            (unless pre (kill-buffer buf))
-            (unless apre
-              (when-let ((ab (find-buffer-visiting af)))
-                (kill-buffer ab)))))))
+  (let ((files 0)
+        (total 0))
+    (dolist (dir (my/notes-archive--roots notes-dir))
+      (when (file-directory-p dir)
+        (dolist (file (my/notes-archive--org-files dir))
+          (when (and (my/notes-archive-file-for file dir)
+                     (not (file-symlink-p file))
+                     (my/notes-archive--has-container-p file))
+            (let* ((af (my/notes-archive-file-for file dir))
+                   (pre (find-buffer-visiting file))
+                   (apre (find-buffer-visiting af))
+                   (buf (or pre (find-file-noselect file))))
+              (unwind-protect
+                  (let ((n (with-current-buffer buf
+                             (my/notes-archive-flush-buffer dir))))
+                    (when (> n 0) (cl-incf files) (cl-incf total n)))
+                (unless pre (kill-buffer buf))
+                (unless apre
+                  (when-let ((ab (find-buffer-visiting af)))
+                    (kill-buffer ab)))))))))
     (message "notes-archive: %d ファイル、%d 件をアーカイブしました" files total)
     (cons files total)))
 

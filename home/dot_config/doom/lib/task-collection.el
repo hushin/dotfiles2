@@ -5,6 +5,8 @@
 
 ;;; Code:
 
+(require 'seq)
+
 
 (defun my/get-title-or-filename (buffer file)
   "Get the Org file #+TITLE property or use the filename if title is nil."
@@ -85,51 +87,54 @@ Optional argument DAYS は期限のX日数（デフォルトは5）"
                                           (org-time-string-to-time
                                             (org-element-property :raw-value scheduled))))))
 
-                ;; 条件判定
-                (when (or
-                        ;; 条件1: todo-keywordがNEXT
-                        (and todo-keyword (string= todo-keyword "NEXT"))
-                        ;; 条件2: DONE/CANCELED以外で、期限がX日以内または予定が今日以前
-                        (and todo-keyword
-                          (not (or (string= todo-keyword "DONE")
-                                  (string= todo-keyword "CANCELED")))
-                          (or (and deadline-date (<= deadline-date future-limit))
-                            (and scheduled-date (<= scheduled-date today)))))
+                ;; family-notes で除外指定された担当タグが付いたタスクは対象外にする
+                (unless (when-let ((skip-tags (bound-and-true-p my/family-notes-skip-tags)))
+                          (seq-some (lambda (tag) (member tag skip-tags)) tags))
+                  ;; 条件判定
+                  (when (or
+                          ;; 条件1: todo-keywordがNEXT
+                          (and todo-keyword (string= todo-keyword "NEXT"))
+                          ;; 条件2: DONE/CANCELED以外で、期限がX日以内または予定が今日以前
+                          (and todo-keyword
+                            (not (or (string= todo-keyword "DONE")
+                                    (string= todo-keyword "CANCELED")))
+                            (or (and deadline-date (<= deadline-date future-limit))
+                              (and scheduled-date (<= scheduled-date today)))))
 
-                  ;; タスクの情報を収集
-                  (let* ((id (my/ensure-org-id element))
-                          (is-next (and todo-keyword (string= todo-keyword "NEXT")))
-                          ;; 期限が明日以降かつNEXTでなく予定が今日以前でもないもの
-                          (is-future-deadline
-                            (and deadline-date
-                              (> deadline-date today)
-                              (not is-next)
-                              (not (and scheduled-date (<= scheduled-date today)))))
-                          (type (my/get-task-type deadline-date scheduled-date todo-keyword))
-                          (task-data (list
-                                        :id id
-                                        :link (my/format-task-link id heading type file-title)
-                                        :is-next is-next
-                                        :is-future-deadline is-future-deadline
-                                        :scheduled-date scheduled-date
-                                        :deadline-date deadline-date
-                                        :has-scheduled (not (null scheduled-date))
-                                        :has-deadline (not (null deadline-date)))))
-                    (push id collected-ids)
-                    (push task-data tasks)))
+                    ;; タスクの情報を収集
+                    (let* ((id (my/ensure-org-id element))
+                            (is-next (and todo-keyword (string= todo-keyword "NEXT")))
+                            ;; 期限が明日以降かつNEXTでなく予定が今日以前でもないもの
+                            (is-future-deadline
+                              (and deadline-date
+                                (> deadline-date today)
+                                (not is-next)
+                                (not (and scheduled-date (<= scheduled-date today)))))
+                            (type (my/get-task-type deadline-date scheduled-date todo-keyword))
+                            (task-data (list
+                                          :id id
+                                          :link (my/format-task-link id heading type file-title)
+                                          :is-next is-next
+                                          :is-future-deadline is-future-deadline
+                                          :scheduled-date scheduled-date
+                                          :deadline-date deadline-date
+                                          :has-scheduled (not (null scheduled-date))
+                                          :has-deadline (not (null deadline-date)))))
+                      (push id collected-ids)
+                      (push task-data tasks)))
 
-                ;; 今週タグ付き・日付なし・未完了タスクを「今週」用に収集
-                (when (and todo-keyword
-                        (member week-tag tags)
-                        (not deadline)
-                        (not scheduled)
-                        (not (string= todo-keyword "DONE"))
-                        (not (string= todo-keyword "CANCELED")))
-                  (let* ((id (my/ensure-org-id element))
-                          (task-data (list
-                                       :id id
-                                       :link (my/format-task-link id heading week-tag file-title))))
-                    (push task-data weekly-tasks)))))))))
+                  ;; 今週タグ付き・日付なし・未完了タスクを「今週」用に収集
+                  (when (and todo-keyword
+                          (member week-tag tags)
+                          (not deadline)
+                          (not scheduled)
+                          (not (string= todo-keyword "DONE"))
+                          (not (string= todo-keyword "CANCELED")))
+                    (let* ((id (my/ensure-org-id element))
+                            (task-data (list
+                                         :id id
+                                         :link (my/format-task-link id heading week-tag file-title))))
+                      (push task-data weekly-tasks))))))))))
 
     ;; 現在のタスクと将来期限タスクに分割
     (let* ((current-tasks (cl-remove-if (lambda (task) (plist-get task :is-future-deadline)) tasks))

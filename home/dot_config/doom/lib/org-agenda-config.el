@@ -2,29 +2,57 @@
 
 ;; org-agenda の設定
 
-(defun my/org--agenda-files-in (dir)
-  "DIR（`org-roam-directory' からの相対パス）配下の org ファイルを返す。"
-  (let ((path (expand-file-name dir org-roam-directory)))
-    (when (file-directory-p path)
-      (directory-files-recursively path "\\.org$"))))
+(require 'seq)
+
+(defun my/org--agenda-files-in (dir &optional root)
+  "DIR（ROOT または `org-roam-directory' からの相対パス）配下の org ファイルを返す。"
+  (let* ((base (or root org-roam-directory))
+         (path (and base (expand-file-name dir base))))
+    (when (and path (file-directory-p path))
+      (directory-files-recursively path "\\.org\\'"))))
+
+(defun my/org--family-agenda-files ()
+  "family-notes の meta/config.org に対応するアジェンダ対象ファイル。
+個人環境かつディレクトリが存在するときだけ、直下の *.org と
+gtd/ areas/ projects/ meetings/ 配下を返す。"
+  (let ((dir (bound-and-true-p my/family-notes-directory)))
+    (when (and dir (file-directory-p dir))
+      (append
+        (seq-filter #'file-regular-p
+                    (directory-files dir t "\\.org\\'"))
+        (my/org--agenda-files-in "gtd" dir)
+        (my/org--agenda-files-in "areas" dir)
+        (my/org--agenda-files-in "projects" dir)
+        (my/org--agenda-files-in "meetings" dir)))))
 
 (defun my/org--default-agenda-files ()
-  "notes の meta/config.org の既定値に対応するアジェンダ対象ファイル。
-リポジトリ直下の *.org と gtd/ areas/ projects/ posts/ resources/ 配下。"
+  "notes と family-notes のアジェンダ対象ファイル。
+notes は直下の *.org と gtd/ areas/ projects/ posts/ resources/ 配下。
+個人環境では family-notes の対象ファイルも合算する。"
   (append
     (when (file-directory-p org-directory)
       (seq-filter #'file-regular-p
-                  (directory-files org-directory t "\\.org$")))
+                  (directory-files org-directory t "\\.org\\'")))
     (my/org--agenda-files-in "gtd")
     (my/org--agenda-files-in "areas")
     (my/org--agenda-files-in "projects")
     (my/org--agenda-files-in "posts")
-    (my/org--agenda-files-in "resources")))
+    (my/org--agenda-files-in "resources")
+    (my/org--family-agenda-files)))
 
 (defun my/org--set-agenda-files ()
   "アジェンダ対象を再計算して `org-agenda-files' に設定する。"
+  (interactive)
   (setq my-default-org-agenda-files (my/org--default-agenda-files))
   (setq org-agenda-files my-default-org-agenda-files))
+
+(defun my/org-agenda-skip-family-other ()
+  "`my/family-notes-skip-tags' に含まれる担当タグが付いた見出しを通常アジェンダから除外する。"
+  (when-let ((skip-tags (bound-and-true-p my/family-notes-skip-tags)))
+    (when (seq-some (lambda (tag) (member tag skip-tags))
+                    (org-get-tags nil t))
+      (save-excursion
+        (or (org-end-of-subtree t) (point-max))))))
 
 ;; `custom.el' は config.el の後に読まれる。Customize が保存した古い
 ;; org-agenda-files（Dropbox 時代のパス）を起動完了後に上書きする。
@@ -211,6 +239,8 @@ Refer to `org-agenda-prefix-format' for more information."
 
   ;; @focus は印なので、継承された見出しを含めて agenda では表示しない
   (setq org-agenda-hide-tags-regexp (concat "^" (regexp-quote my/org-focus-tag) "$"))
+  ;; family-notes で他メンバー担当として除外指定されたタグを通常アジェンダから外す
+  (setq org-agenda-skip-function-global #'my/org-agenda-skip-family-other)
 
   (setq
     ;; org-agenda-skip-scheduled-if-done t
@@ -304,6 +334,8 @@ Refer to `org-agenda-prefix-format' for more information."
                (org-agenda-overriding-header "Tasks")
                (org-super-agenda-groups
                  '(
+                    (:name "Family"
+                      :file-path "family-notes/")
                     (:name "Important"
                       :tag "Important"
                       :priority "A"
@@ -320,6 +352,23 @@ Refer to `org-agenda-prefix-format' for more information."
                ))
            ))
        )
+       ("F" "Family tasks (all assignees)"
+         ((agenda ""
+            ((org-agenda-files (my/org--family-agenda-files))
+             (org-agenda-skip-function-global nil)
+             (org-agenda-overriding-header "Family Schedule (7 days)")
+             (org-agenda-span 7)
+             (org-agenda-show-log nil)
+             (org-agenda-clockreport-mode nil)))
+          (alltodo ""
+            ((org-agenda-files (my/org--family-agenda-files))
+             (org-agenda-skip-function-global nil)
+             (org-agenda-overriding-header "Family Tasks")
+             (org-super-agenda-groups
+               (if (fboundp 'my/family-notes-super-agenda-groups)
+                   (my/family-notes-super-agenda-groups)
+                 '((:name "NEXT" :todo "NEXT")
+                   (:auto-tags t))))))))
        ("W" "for Weekly review"
          (
            (todo "NEXT" ((org-agenda-overriding-header "\nNEXT")))
@@ -335,6 +384,8 @@ Refer to `org-agenda-prefix-format' for more information."
                (org-agenda-overriding-header "Tasks")
                (org-super-agenda-groups
                  '(
+                    (:name "Family"
+                      :file-path "family-notes/")
                     (:name "Important"
                       :tag "Important"
                       :priority "A"

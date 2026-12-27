@@ -92,6 +92,71 @@ function crrepo
     gh repo create $repoName --source=. $argv
 end
 
+function my-ghq-get -d "Fuzzy-find GitHub repo, clone via ghq, and cd into it"
+    set -l git_user (git config user.name)
+    if test -z "$git_user"
+        echo "Error: git user.name not configured" >&2
+        return 1
+    end
+
+    set -l sandbox_suffix "-sandbox"
+    set -l jq_filter '.[] | "\(.updatedAt)\t\(.nameWithOwner)\t\(if (.description // "") == "" then "No description" else (.description | gsub("[\\r\\n\\t]+"; " ")) end)"'
+
+    # Get repositories from both main user and sandbox user
+    set -l repos_info (
+        begin
+            gh repo list "$git_user" --json nameWithOwner,description,updatedAt --jq "$jq_filter" 2>/dev/null
+            gh repo list "$git_user$sandbox_suffix" --json nameWithOwner,description,updatedAt --jq "$jq_filter" 2>/dev/null
+        end | sort -r | uniq -f1
+    )
+
+    if test (count $repos_info) -eq 0
+        echo "Error: No repositories found or failed to fetch from GitHub" >&2
+        return 1
+    end
+
+    # Format repositories for display
+    set -l formatted_repos (
+        printf '%s\n' $repos_info | awk -F'\t' '{
+            split($1, date_parts, "T")
+            printf "%-12s %-35s %s\n", date_parts[1], $2, $3
+        }'
+    )
+
+    # Let user select repository with fzf
+    set -l fzf_opts --prompt="Select repository (date repo desc): " --height=40% --reverse
+    if set -q argv[1]
+        set fzf_opts $fzf_opts --query (string join " " $argv)
+    end
+
+    set -l selected_line (printf '%s\n' $formatted_repos | fzf $fzf_opts)
+
+    if test -z "$selected_line"
+        echo "No repository selected."
+        return 0
+    end
+
+    set -l selected_repo (echo "$selected_line" | awk '{print $2}')
+    echo "Getting repository: $selected_repo"
+
+    if not ghq get -p "$selected_repo"
+        echo "Error: Failed to clone repository: $selected_repo" >&2
+        return 1
+    end
+
+    set -l repo_dir (ghq list -p -e "github.com/$selected_repo" | head -n1)
+    if test -z "$repo_dir"
+        set repo_dir (ghq root)"/github.com/$selected_repo"
+    end
+
+    if test -d "$repo_dir"
+        cd "$repo_dir"
+    else
+        echo "Error: Cloned directory not found: $repo_dir" >&2
+        return 1
+    end
+end
+
 function gwt -d "git work tree" -a branch
     set -l gitCdupDir (git rev-parse --show-cdup)
     git worktree add {$gitCdupDir}git-worktrees/$branch -b $branch

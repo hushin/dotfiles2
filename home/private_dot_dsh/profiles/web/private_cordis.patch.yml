@@ -1,0 +1,47 @@
+# Your patch layer for this dsh profile, applied after every bundle layer:
+# a top-level YAML array of loader patch entries (id-targeted config
+# overrides, disables, and insert lists; `!!js` expressions allowed).
+- id: ui-settings-general
+  name: "@deepseek-ai/dsh-client-ui-settings-general"
+  config:
+    welcomeNoticeVersion: 2026-09-28.1
+- id: llm-pi-ai
+  name: "@deepseek-ai/dsh-llm-pi-ai"
+  config:
+    providers:
+      deploy:
+        displayName: Deploy
+        apiKeyEnv: DEPLOY_API_KEY
+        api: openai-completions
+        baseURL: https://api-sf1.deploy.com/api/v1
+        models:
+          - id: deepseek-ai/deepseek-v4.1-flash-1214
+            name: deepseek-ai/deepseek-v4.1-flash-1214
+          - id: deepseek-ai/deepseek-v4.1-flash-1017
+            name: deepseek-ai/deepseek-v4.1-flash-1017
+          - id: zai-org/glm-5.3-flash
+            name: zai-org/glm-5.3-flash
+- id: agent-default-model
+  name: "@deepseek-ai/dsh-agent-default-model"
+  config:
+    provider: deploy
+    model: deepseek-ai/deepseek-v4.1-flash-1214
+- id: agent-preset-registry
+  name: "@deepseek-ai/dsh-agent-preset-registry"
+  config:
+    default: standard
+    selectedDefault: standard
+- id: permission
+  name: "@deepseek-ai/dsh-permission-presets"
+  config:
+    presets:
+      read-only:
+        sandbox: read-only
+        approval: ask
+      workspace-write:
+        sandbox: workspace-write
+        approval: ask
+      danger-full-access:
+        sandbox: danger-full-access
+        approval: never
+    defaultPreset: danger-full-access

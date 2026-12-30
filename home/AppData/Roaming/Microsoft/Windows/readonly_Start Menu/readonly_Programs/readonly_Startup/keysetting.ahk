@@ -315,7 +315,71 @@ ActivateOrRun(exeName, runCmd?) {
     }
 }
 
+; 同一アプリケーションのウィンドウを切り替え（macOS の Cmd+` 相当）
+SwitchSameAppWindow() {
+    activeHwnd := WinExist("A")
+    if (!activeHwnd)
+        return
+
+    try {
+        activeProc := WinGetProcessName(activeHwnd)
+        activeClass := WinGetClass(activeHwnd)
+    } catch {
+        return
+    }
+
+    prev := A_DetectHiddenWindows
+    DetectHiddenWindows(false)
+    targets := []
+    try {
+        for hwnd in WinGetList() {
+            try {
+                if (WinGetProcessName(hwnd) != activeProc)
+                    continue
+                ; Explorer はタスクバーやデスクトップを除外し、ファイラー同士のみ対象にする
+                if (activeProc = "explorer.exe" && WinGetClass(hwnd) != activeClass)
+                    continue
+                if (WinGetTitle(hwnd) = "")
+                    continue
+                ; 最小化ウィンドウは除外（macOS 同様）
+                if (WinGetMinMax(hwnd) = -1)
+                    continue
+                ; モーダルダイアログ等で無効化されているウィンドウを除外 (WS_DISABLED)
+                if (WinGetStyle(hwnd) & 0x08000000)
+                    continue
+
+                exStyle := WinGetExStyle(hwnd)
+                ; ツールウィンドウ(WS_EX_TOOLWINDOW)や非アクティブ化ウィンドウ(WS_EX_NOACTIVATE)を除外
+                if ((exStyle & 0x00000080) && !(exStyle & 0x00040000))
+                    continue
+                if (exStyle & 0x08000000)
+                    continue
+
+                ; 別仮想デスクトップ等でクロークされているウィンドウを除外 (DWMWA_CLOAKED = 14)
+                cloaked := 0
+                DllCall("dwmapi\DwmGetWindowAttribute", "Ptr", hwnd, "UInt", 14, "UInt*", &cloaked, "UInt", 4)
+                if (cloaked != 0)
+                    continue
+
+                targets.Push(hwnd)
+            }
+        }
+    } finally {
+        DetectHiddenWindows(prev)
+    }
+
+    if (targets.Length < 2)
+        return
+
+    ; 同一アプリ内で Z オーダー最背面のウィンドウを前面へ（3枚以上でも全巡回）
+    nextHwnd := targets[targets.Length]
+    if (nextHwnd = activeHwnd)
+        nextHwnd := targets[1]
+    WinActivate("ahk_id " nextHwnd)
+}
+
 ; RAlt + キー でアプリ切り替え
+RAlt & a:: SwitchSameAppWindow()
 RAlt & 1:: ActivateOrRun("1Password.exe")
 RAlt & 2:: ActivateOrRun("claude.exe", EnvGet("LocalAppData") "\AnthropicClaude\claude.exe")
 RAlt & 3:: ActivateOrRun("firefox.exe")

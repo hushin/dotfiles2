@@ -26,7 +26,7 @@ description: >-
 | プラグイン本体 | `~/.dsh/plugins/<name>/` | `home/private_dot_dsh/plugins/<name>/` |
 | web プロファイル manifest | `~/.dsh/profiles/web/package.json` | `home/private_dot_dsh/profiles/web/private_package.json` |
 | DSH スキル | `~/.dsh/skills/<name>/SKILL.md` | `home/private_dot_dsh/skills/<name>/private_SKILL.md` |
-| グローバルルール | `~/.dsh/AGENTS.md` | `home/private_dot_dsh/private_AGENTS.md` |
+| グローバルルール | `~/.dsh/AGENTS.md` | `home/private_dot_dsh/private_AGENTS.md.tmpl` |
 
 ## 進め方 A: デプロイ先で直して取り込む（試行錯誤向き）
 

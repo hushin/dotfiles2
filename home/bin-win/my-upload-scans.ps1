@@ -53,31 +53,35 @@ $ErrorActionPreference = 'Continue'
 $ScanSnapHomeRoot = Join-Path $env:APPDATA 'PFU\ScanSnap Home\ScanSnap Home'
 
 # Label         : ログと台帳での識別子
-# Path          : アップロード元フォルダ
+# Paths         : アップロード元フォルダ一覧 (直下の PDF のみ対象、サブフォルダは辿らない)
 # DriveFolderId : アップロード先 Google Drive フォルダ ID
+# ルート直下の PDF は既定で doc 行き。
 # レシート/名刺 は送り先が未定なので既定で無効。設定したら Enabled を $true にする
 $Sources = @(
     @{
         Label         = 'doc'
-        Path          = Join-Path $ScanSnapHomeRoot 'doc'
+        Paths         = @(
+            $ScanSnapHomeRoot
+            (Join-Path $ScanSnapHomeRoot 'doc')
+        )
         DriveFolderId = '1hvj4Qg3CfkYzWOM1vPIE9L4SNCEN4mmD'
         Enabled       = $true
     }
     @{
         Label         = 'manual'
-        Path          = Join-Path $ScanSnapHomeRoot 'manual'
+        Paths         = @((Join-Path $ScanSnapHomeRoot 'manual'))
         DriveFolderId = '1fgXIsNV_9IMAOsk4NapyvOWBwXTKPaxY'
         Enabled       = $true
     }
     @{
         Label         = 'meishi'
-        Path          = Join-Path $ScanSnapHomeRoot '名刺'
+        Paths         = @((Join-Path $ScanSnapHomeRoot '名刺'))
         DriveFolderId = ''
         Enabled       = $false
     }
     @{
         Label         = 'receipt'
-        Path          = Join-Path $ScanSnapHomeRoot 'レシート'
+        Paths         = @((Join-Path $ScanSnapHomeRoot 'レシート'))
         DriveFolderId = ''
         Enabled       = $false
     }
@@ -335,13 +339,20 @@ function Send-ToDrive {
         fields            = 'id,name,size,md5Checksum,webViewLink'
     } | ConvertTo-Json -Compress)
 
-    $res = Invoke-GwsJson @(
-        'drive', 'files', 'create',
-        '--params', $params,
-        '--json', $meta,
-        '--upload', $File.FullName,
-        '--upload-content-type', 'application/pdf'
-    )
+    # gws はパストラバーサル対策で --upload の対象をカレントディレクトリ配下に
+    # 制限しているため、ファイルの親フォルダへ移動して相対パスで渡す
+    Push-Location -LiteralPath $File.DirectoryName
+    try {
+        $res = Invoke-GwsJson @(
+            'drive', 'files', 'create',
+            '--params', $params,
+            '--json', $meta,
+            '--upload', ".\$($File.Name)",
+            '--upload-content-type', 'application/pdf'
+        )
+    } finally {
+        Pop-Location
+    }
 
     if (-not $res -or -not $res.id) {
         throw "アップロード結果に id がありません"
@@ -410,85 +421,93 @@ $prunedCount = 0
 $failed = 0
 
 foreach ($src in $targets) {
-    Write-Log "--- [$($src.Label)] $($src.Path)"
-
-    if (-not (Test-Path $src.Path)) {
-        Write-Log "WARNING: フォルダが見つかりません: $($src.Path)"
-        continue
-    }
     if ([string]::IsNullOrWhiteSpace($src.DriveFolderId)) {
+        Write-Log "--- [$($src.Label)]"
         Write-Log "WARNING: DriveFolderId が未設定のためスキップします"
         continue
     }
 
-    $files = @(Get-ChildItem -Path $src.Path -File -Filter *.pdf | Sort-Object Name)
-    if ($files.Count -eq 0) {
-        Write-Log "PDF なし"
-        continue
-    }
+    foreach ($srcPath in @($src.Paths)) {
+        Write-Log "--- [$($src.Label)] $srcPath"
 
-    foreach ($file in $files) {
-        $ageMin = ($now - $file.LastWriteTime).TotalMinutes
-        if ($ageMin -lt $MinAgeMinutes) {
-            Write-Log "SKIP (書き込み直後のため保留): $($file.Name)"
-            $skipped++
+        if (-not (Test-Path -LiteralPath $srcPath)) {
+            Write-Log "WARNING: フォルダが見つかりません: $srcPath"
             continue
         }
 
-        try {
-            $md5 = Get-FileMd5 -Path $file.FullName
-        } catch {
-            Write-Log "ERROR: ハッシュ計算に失敗: $($file.Name) : $($_.Exception.Message)"
-            $failed++
+        $files = @(Get-ChildItem -LiteralPath $srcPath -File -Filter *.pdf | Sort-Object Name)
+        if ($files.Count -eq 0) {
+            Write-Log "PDF なし"
             continue
         }
 
-        $ledgerKey = "$($src.Label):$md5"
-
-        if ((Test-LedgerHasKey -Table $ledger.files -Key $ledgerKey) -and -not $Force) {
-            $entry = $ledger.files[$ledgerKey]
-            Write-Log "SKIP (アップロード済み $($entry.uploadedAt)): $($file.Name)"
-            $skipped++
-            if ($Prune) {
-                $prunedCount += (Move-ToPrune -File $file -Label $src.Label -Year ([int]$entry.year))
+        foreach ($file in $files) {
+            $ageMin = ($now - $file.LastWriteTime).TotalMinutes
+            if ($ageMin -lt $MinAgeMinutes) {
+                Write-Log "SKIP (書き込み直後のため保留): $($file.Name)"
+                $skipped++
+                continue
             }
-            continue
-        }
 
-        $year = Get-ScanYear -File $file -Fallback $currentYear
-        $destName = "$($src.Label) / $year / $($file.Name)"
-
-        if ($DryRun) {
-            $kb = [math]::Round($file.Length / 1KB, 1)
-            Write-Log "DRYRUN upload: $($file.Name) [${kb} KB] -> $destName"
-            $uploaded++
-            continue
-        }
-
-        try {
-            $yearFolderId = Get-OrCreateDriveFolder -ParentId $src.DriveFolderId -Name "$year" -Ledger $ledger
-            $res = Send-ToDrive -File $file -ParentId $yearFolderId -Md5 $md5 -SourceLabel $src.Label
-
-            Add-LedgerEntry -Table $ledger.files -Key $ledgerKey -Value ([ordered]@{
-                name       = $file.Name
-                source     = $src.Label
-                year       = $year
-                driveId    = $res.id
-                drivePath  = $destName
-                size       = $file.Length
-                uploadedAt = (Get-Date -Format 'yyyy-MM-dd HH:mm:ss')
-            })
-            Save-Ledger -Ledger $ledger
-
-            Write-Log "OK  : $($file.Name) -> $destName"
-            $uploaded++
-
-            if ($Prune) {
-                $prunedCount += (Move-ToPrune -File $file -Label $src.Label -Year $year)
+            try {
+                $md5 = Get-FileMd5 -Path $file.FullName
+            } catch {
+                Write-Log "ERROR: ハッシュ計算に失敗: $($file.Name) : $($_.Exception.Message)"
+                $failed++
+                continue
             }
-        } catch {
-            Write-Log "ERROR: $($file.Name) : $($_.Exception.Message)"
-            $failed++
+
+            $ledgerKey = "$($src.Label):$md5"
+
+            if ((Test-LedgerHasKey -Table $ledger.files -Key $ledgerKey) -and -not $Force) {
+                $entry = $ledger.files[$ledgerKey]
+                Write-Log "SKIP (アップロード済み $($entry.uploadedAt)): $($file.Name)"
+                $skipped++
+                if ($Prune) {
+                    if ($DryRun) {
+                        Write-Log "DRYRUN move (退避): $($file.Name)"
+                    } else {
+                        $prunedCount += (Move-ToPrune -File $file -Label $src.Label -Year ([int]$entry.year))
+                    }
+                }
+                continue
+            }
+
+            $year = Get-ScanYear -File $file -Fallback $currentYear
+            $destName = "$($src.Label) / $year / $($file.Name)"
+
+            if ($DryRun) {
+                $kb = [math]::Round($file.Length / 1KB, 1)
+                Write-Log "DRYRUN upload: $($file.Name) [${kb} KB] -> $destName"
+                $uploaded++
+                continue
+            }
+
+            try {
+                $yearFolderId = Get-OrCreateDriveFolder -ParentId $src.DriveFolderId -Name "$year" -Ledger $ledger
+                $res = Send-ToDrive -File $file -ParentId $yearFolderId -Md5 $md5 -SourceLabel $src.Label
+
+                Add-LedgerEntry -Table $ledger.files -Key $ledgerKey -Value ([ordered]@{
+                    name       = $file.Name
+                    source     = $src.Label
+                    year       = $year
+                    driveId    = $res.id
+                    drivePath  = $destName
+                    size       = $file.Length
+                    uploadedAt = (Get-Date -Format 'yyyy-MM-dd HH:mm:ss')
+                })
+                Save-Ledger -Ledger $ledger
+
+                Write-Log "OK  : $($file.Name) -> $destName"
+                $uploaded++
+
+                if ($Prune) {
+                    $prunedCount += (Move-ToPrune -File $file -Label $src.Label -Year $year)
+                }
+            } catch {
+                Write-Log "ERROR: $($file.Name) : $($_.Exception.Message)"
+                $failed++
+            }
         }
     }
 }

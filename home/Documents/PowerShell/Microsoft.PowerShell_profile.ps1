@@ -14,8 +14,6 @@ $env:FZF_DEFAULT_OPTS = "--height 70% --layout=reverse --border --ansi --inline-
 # ref. https://secon.dev/entry/2020/08/17/070735/
 Set-PSReadLineOption -EditMode Emacs
 Set-PSReadLineOption -BellStyle None
-# 標準だと Ctrl+d は DeleteCharOrExit のため、うっかり端末が終了することを防ぐ
-Set-PSReadLineKeyHandler -Chord 'Ctrl+d' -Function DeleteChar
 # EditMode Emacs 標準のタブ補完
 Set-PSReadLineKeyHandler -Key Tab -Function Complete
 # メニュー補完に変更
@@ -56,7 +54,8 @@ Set-Alias nth New-TabHere
 # 実行後入力待ちになるため、AcceptLine を実行する
 Set-PSReadLineKeyHandler -Chord 'Ctrl+]' -ScriptBlock { gf; [Microsoft.PowerShell.PSConsoleReadLine]::AcceptLine() }
 # Ctrl+j: zoxideの履歴からディレクトリを選択して移動
-Set-PSReadLineKeyHandler -Chord 'Ctrl+j' -ScriptBlock {
+# Win32 Input Mode 非対応の端末（herdr-app 等）では ConPTY が Ctrl+j (0x0A) を Ctrl+Enter として渡すため両方登録する
+Set-PSReadLineKeyHandler -Chord 'Ctrl+j', 'Ctrl+Enter' -ScriptBlock {
     $selection = zoxide query --list | fzf
     if ($selection) {
         Set-Location $selection

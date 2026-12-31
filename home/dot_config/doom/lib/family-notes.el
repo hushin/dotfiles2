@@ -9,7 +9,10 @@
 ;;   SPC n F m : 家族会議の議事録 (meetings/YYYY/YYYY-MM-DD.org) を開く / 作成
 ;;   SPC n F k : 家計メモ (finance/YYYY/YYYY-MM.org) を開く / 作成
 ;;   SPC n F i : gtd/inbox-bot.org を開く
+;;   SPC n F r : family-notes のみを候補にして org-refile する
 ;;   SPC n F d : family-notes のルートディレクトリを dired で開く
+;;
+;; org-mode では `, r F'・`, s R'、org-agenda-mode では `, R' からも実行できる。
 
 ;;; Code:
 
@@ -17,8 +20,16 @@
 (require 'seq)
 (require 'subr-x)
 
+(defvar org-refile-targets)
+(defvar org-refile-use-outline-path)
+(defvar org-refile-use-cache)
+(defvar org-capture-mode)
+
 (defvar my/family-notes-directory nil
   "家族用ノートリポジトリのディレクトリ（個人環境のみ設定）。")
+
+(defvar my/family-notes-refile-maxlevel 3
+  "family-notes への refile 対象に含める見出しの最大レベル。")
 
 (defvar my/family-notes-assignee-tags nil
   "family-notes の担当タグ候補（`meta/config.org' の `#+family_tags:' から読み込む）。")
@@ -217,6 +228,41 @@ MONTH 省略時は対話的に年月を入力する（既定は今月）。"
   (interactive)
   (dired (my/family-notes--ensure-dir)))
 
+(defun my/family-notes--refile-files ()
+  "family-notes 配下の refile 対象 org ファイル一覧を返す（meta/ と archives/ は除く）。"
+  (let* ((dir (my/family-notes--ensure-dir))
+         (meta-prefix (file-name-as-directory
+                       (my/family-notes--normalize-path
+                        (expand-file-name "meta" dir)))))
+    (seq-remove (lambda (file)
+                  (string-prefix-p meta-prefix
+                                   (my/family-notes--normalize-path file)))
+                (my/family-notes--list-org-files dir))))
+
+;;;###autoload
+(defun my/family-notes-refile ()
+  "family-notes 配下のファイルのみを候補にして `org-refile' する。
+`org-mode'、`org-agenda-mode'、`org-capture-mode' のいずれからも呼び出せる。
+前置引数（C-u でジャンプなど）はそのまま `org-refile' / `org-agenda-refile' に渡す。"
+  (interactive)
+  (require 'org-refile)
+  (let ((files (my/family-notes--refile-files)))
+    (unless files
+      (user-error "family-notes に refile 対象の org ファイルが見つかりません"))
+    (let ((org-refile-targets `((,files :maxlevel . ,my/family-notes-refile-maxlevel)))
+          (org-refile-use-outline-path (or org-refile-use-outline-path 'file))
+          (org-refile-use-cache nil))
+      (cond
+       ((bound-and-true-p org-capture-mode)
+        (call-interactively #'org-capture-refile))
+       ((derived-mode-p 'org-agenda-mode)
+        (call-interactively #'org-agenda-refile))
+       ((or (derived-mode-p 'org-mode)
+            (equal current-prefix-arg '(4)))
+        (call-interactively #'org-refile))
+       (t
+        (user-error "org-mode または org-agenda-mode バッファで実行してください"))))))
+
 ;;;; meta/config.org からの設定読み込み・担当タグの入力補助
 
 (defun my/family-notes--read-config-words (file key)
@@ -318,7 +364,19 @@ MONTH 省略時は対話的に年月を入力する（既定は今月）。"
           :desc "Family meeting note" "m" #'my/family-notes-open-meeting
           :desc "Family finance note" "k" #'my/family-notes-open-finance
           :desc "Family inbox" "i" #'my/family-notes-open-inbox
-          :desc "Open family-notes dir" "d" #'my/family-notes-open-dired))))
+          :desc "Refile to family-notes" "r" #'my/family-notes-refile
+          :desc "Open family-notes dir" "d" #'my/family-notes-open-dired)))
+  (map! :after org
+        :map org-mode-map
+        :localleader
+        (:prefix ("r" . "refile")
+         :desc "Refile to family-notes" "F" #'my/family-notes-refile)
+        (:prefix ("s" . "tree/subtree")
+         :desc "Refile to family-notes" "R" #'my/family-notes-refile))
+  (map! :after org-agenda
+        :map org-agenda-mode-map
+        :localleader
+        :desc "Refile to family-notes" "R" #'my/family-notes-refile))
 
 (provide 'family-notes)
 ;;; lib/family-notes.el ends here

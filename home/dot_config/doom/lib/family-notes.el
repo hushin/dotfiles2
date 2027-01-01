@@ -369,9 +369,9 @@ MONTH 省略時は対話的に年月を入力する（既定は今月）。"
   (map! :after org
         :map org-mode-map
         :localleader
-        (:prefix ("r" . "refile")
+        (:prefix "r"
          :desc "Refile to family-notes" "F" #'my/family-notes-refile)
-        (:prefix ("s" . "tree/subtree")
+        (:prefix "s"
          :desc "Refile to family-notes" "R" #'my/family-notes-refile))
   (map! :after org-agenda
         :map org-agenda-mode-map

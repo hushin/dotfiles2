@@ -409,7 +409,7 @@ level 0 のノードはファイル先頭の :ID: を持つ org-roam 管理フ�
 (map! :after org
       :map org-mode-map
       :localleader
-      (:prefix ("a" . "attachments")
+      (:prefix "a"
        :desc "Upload clipboard image (R2)" "y" #'r2-uploader-yank-image
        :desc "Upload file (R2)" "U" #'r2-uploader-insert-file))
 

@@ -2,7 +2,7 @@
 {{- if ne (env "REMOTE_CONTAINERS") "true" }}
 # language
 node = "lts"
-pnpm = "latest"
+pnpm = "12"
 deno = "latest"
 python = "latest"
 go = "latest"
@@ -39,6 +39,7 @@ coreutils = "latest"
 {{- else }}
 "cargo:eza" = "latest"
 {{- end }}
+usage = "latest"
 
 # tmux = "latest"
 # shellcheck = "latest"
@@ -47,3 +48,7 @@ coreutils = "latest"
 [settings]
 # package.json の packageManager / devEngines.packageManager から pnpm のバージョンを読む
 idiomatic_version_file_enable_tools = ["node", "pnpm"]
+trusted_config_paths = [
+  "~/ghq/github.com/hushin",
+  "~/ghq/github.com/hushin-sandbox",
+]

@@ -3,7 +3,8 @@
 ;; 家族用ノートリポジトリ (family-notes) の閲覧・作成・編集を補助する。
 ;; 規約は family-notes/AGENTS.md および orgnote の apps/family-web と揃える。
 ;;
-;; 主なコマンド (SPC n F 配下):
+;; 主なコマンド (SPC n F 配下 / C-c n F):
+;;   C-c n F   : family-notes のファイルを選んで開く (SPC n F f と同じ)
 ;;   SPC n F f : family-notes のファイルを選んで開く
 ;;   SPC n F n : プリセット (meetings / finance / projects / areas / notes) で新規ノート作成
 ;;   SPC n F m : 家族会議の議事録 (meetings/YYYY/YYYY-MM-DD.org) を開く / 作成
@@ -139,9 +140,10 @@
     s))
 
 ;;;###autoload
-(defun my/family-notes-find-file ()
-  "family-notes 配下の org ファイルをタイトルとパスから選んで開く。"
-  (interactive)
+(defun my/family-notes-find-file (&optional other-window)
+  "family-notes 配下の org ファイルをタイトルとパスから選んで開く。
+前置引数 OTHER-WINDOW 指定時は別ウィンドウで開く。"
+  (interactive "P")
   (let* ((dir (my/family-notes--ensure-dir))
          (files (my/family-notes--list-org-files dir))
          (candidates
@@ -154,7 +156,9 @@
       (user-error "family-notes に org ファイルが見つかりません"))
     (let* ((choice (completing-read "Family note: " candidates nil t))
            (file (cdr (assoc choice candidates))))
-      (find-file file))))
+      (if other-window
+          (find-file-other-window file)
+        (find-file file)))))
 
 ;;;###autoload
 (defun my/family-notes-open-meeting (&optional date)
@@ -355,6 +359,7 @@ MONTH 省略時は対話的に年月を入力する（既定は今月）。"
 ;;;; キーバインド
 
 (when my/family-notes-directory
+  (map! "C-c n F" #'my/family-notes-find-file)
   (map! :leader
         (:prefix "n"
          "F" nil

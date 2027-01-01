@@ -45,7 +45,7 @@
 	# https://motemen.hatenablog.com/entry/2022/04/git-aliases
 	fixit = commit --amend --no-edit
 
-	default-branch = "!f() { branch=$(git remote show origin 2>/dev/null | sed -n \"s/.*HEAD branch: //p\"); if [ -n \"$branch\" ]; then echo \"$branch\"; else git config --get init.defaultBranch || echo \"main\"; fi; }; f"
+	default-branch = "!f() { branch=$(LC_ALL=C git remote show origin 2>/dev/null | sed -n \"s/.*HEAD branch: //p\"); if [ -n \"$branch\" ]; then echo \"$branch\"; else git config --get init.defaultBranch || echo \"main\"; fi; }; f"
 	swd = !git switch `git default-branch`
 	# トピックブランチで作業中、default branchの変更を取り入れたいとき
 	rebd = !git fetch origin && git rebase --rebase-merges origin/`git default-branch`

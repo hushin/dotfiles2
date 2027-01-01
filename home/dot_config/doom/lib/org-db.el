@@ -259,7 +259,7 @@ VALUES は `(\"列名\" . 表示値)' の alist。"
 (defun my/db--query-rows (&optional id)
   "org-roam のノードから行を読む。ID があればそのノードだけを読む。"
   (if id
-      (when-let ((node (org-roam-node-from-id id)))
+      (when-let* ((node (org-roam-node-from-id id)))
         (list (my/db--node-row node)))
     (mapcar #'my/db--node-row
             (seq-filter (lambda (node)
@@ -580,7 +580,7 @@ NOW は date 型 :default `today' の基準時刻（省略時は現在時刻）�
 (defun my/db--refresh-row (row column)
   "ROW を DB から読み直し、必要なら 1 行だけ描き直す。
 COLUMN が現在のソート列なら並び順が変わるので全体を描き直す。"
-  (if-let ((new (my/db--read-row (my/db-row-id row))))
+  (if-let* ((new (my/db--read-row (my/db-row-id row))))
       (progn
         (setf (my/db-row-file row) (my/db-row-file new)
               (my/db-row-title row) (my/db-row-title new)

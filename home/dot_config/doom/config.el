@@ -153,7 +153,7 @@
 
 (setq calendar-week-start-day 1)
 ;; Displaying week numbers in calendar
-(copy-face font-lock-constant-face 'calendar-iso-week-face)
+(copy-face 'font-lock-constant-face 'calendar-iso-week-face)
 (set-face-attribute 'calendar-iso-week-face nil
                     :height 1.0
                     :foreground "gray50")
@@ -219,7 +219,6 @@ level 0 のノードはファイル先頭の :ID: を持つ org-roam 管理フ�
 (map!
   "C-c a" #'org-agenda
   "C-c c" #'org-capture
-  "C-c j" #'org-journal-new-entry
   "C-c n l" #'org-roam-buffer-toggle
   "C-c n f" #'my/org-roam-node-find
   "C-c l" #'org-roam-dailies-goto-today
@@ -289,14 +288,8 @@ level 0 のノードはファイル先頭の :ID: を持つ org-roam 管理フ�
   (my/family-notes-register-capture-templates)
 
 
-  ;; journal
-  (setq org-journal-file-format "%Y-%m-%d")
-  (setq org-journal-date-format "%Y-%m-%d %A")
-  ;; (setq org-journal-time-format "%R ")
-  (setq org-journal-file-type 'weekly)
-  (setq org-journal-find-file 'find-file)
-  (setq org-extend-today-until '3)
-  (add-hook 'org-journal-after-entry-create-hook 'evil-insert-state)
+  ;; 深夜 3 時までを「今日」として扱う（org-agenda / org-roam-dailies 等）
+  (setq org-extend-today-until 3)
   (setq org-startup-with-inline-images t)
 
   (setq org-M-RET-may-split-line '((item . t)))
@@ -363,8 +356,30 @@ level 0 のノードはファイル先頭の :ID: を持つ org-roam 管理フ�
   )
 
 (after! org-roam-protocol
+  (defvar org-capture-link-is-already-stored)
   (defun org-roam-protocol-open-ref (info)
     "Process an org-protocol://roam-ref?ref= style url with INFO."
+    (unless (plist-get info :ref)
+      (user-error "No ref key provided"))
+    (org-roam-plist-map! (lambda (k v)
+                           (org-link-decode
+                            (if (equal k :ref)
+                                (org-protocol-sanitize-uri v)
+                              v)))
+                         info)
+    (when org-roam-protocol-store-links
+      (push (list (plist-get info :ref)
+                  (plist-get info :title))
+            org-stored-links))
+    (org-link-store-props :type (and (string-match org-link-plain-re
+                                                   (plist-get info :ref))
+                                     (match-string 1 (plist-get info :ref)))
+                          :link (plist-get info :ref)
+                          :annotation (org-link-make-string (plist-get info :ref)
+                                                            (or (plist-get info :title)
+                                                                (plist-get info :ref)))
+                          :initial (or (plist-get info :body) ""))
+    (raise-frame)
     (let ((org-capture-link-is-already-stored t))
       (org-roam-capture-
         :keys (plist-get info :template)

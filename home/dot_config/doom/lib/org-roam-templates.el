@@ -1,4 +1,4 @@
-;;; org-roam-templates.el --- Org-roam capture templates configuration
+;;; org-roam-templates.el --- Org-roam capture templates configuration -*- lexical-binding: t; -*-
 
 (setq org-roam-dailies-directory "daily/")
 
@@ -11,7 +11,6 @@
 * 今日の目標
 
 * 思い+タスク
-{{- if .personal }}
 # - 理想の制御：理想の今日のイメージをクリアにする
 #   - 1. フリーライティングする
 #     - 理想の一日のイメージを作る
@@ -23,14 +22,6 @@
 
 ** TODO 日記を書く
 ** TODO エントリー消化
-{{- else }}
-# 確認リスト
-# - 前日のタスクで残っているもの
-# - カレンダーで今日の予定
-# - スプリントゴール タスク
-# - org-agenda
-# - Slack Later
-{{- end }}
 
 * できれば
 ")))

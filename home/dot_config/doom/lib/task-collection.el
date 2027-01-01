@@ -32,9 +32,9 @@ TODO-KEYWORD - TODOキーワード"
     (t "")))
 
 (defun my/ensure-org-id (pom)
-  "ポイントPOMにorg-idがなければ作成し、IDを返す"
-  (or (org-id-get pom)
-    (org-id-get-create pom)))
+  "ポイントまたは要素 POM に org-id がなければ作成し、ID を返す。"
+  (let ((pos (if (consp pom) (org-element-property :begin pom) pom)))
+    (org-id-get pos t)))
 
 (defun my/format-task-link (id heading type file-title)
   "タスクへのリンクを整形する"
@@ -88,7 +88,7 @@ Optional argument DAYS は期限のX日数（デフォルトは5）"
                                             (org-element-property :raw-value scheduled))))))
 
                 ;; family-notes で除外指定された担当タグが付いたタスクは対象外にする
-                (unless (when-let ((skip-tags (bound-and-true-p my/family-notes-skip-tags)))
+                (unless (when-let* ((skip-tags (bound-and-true-p my/family-notes-skip-tags)))
                           (seq-some (lambda (tag) (member tag skip-tags)) tags))
                   ;; 条件判定
                   (when (or

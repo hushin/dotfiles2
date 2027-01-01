@@ -17,7 +17,7 @@
 (defun my/org--save-modified-agenda-buffers ()
   "編集済みの org-agenda-files のバッファを保存する。"
   (dolist (file (org-agenda-files))
-    (when-let ((buf (find-buffer-visiting file)))
+    (when-let* ((buf (find-buffer-visiting file)))
       (with-current-buffer buf
         (when (buffer-modified-p)
           (save-buffer))))))
@@ -25,10 +25,11 @@
 
 (defun my/org-week-info (delta)
   "今週からDELTA週ずれた週番号を返す。年またぎ考慮。"
-  (let* ((now (decode-time))
+  (let* ((now-time (current-time))
+          (now (decode-time now-time))
           (dow (nth 6 now))
           (days-since-mon (if (= dow 0) 6 (- dow 1)))
-          (this-monday (time-subtract (current-time)
+          (this-monday (time-subtract now-time
                          (seconds-to-time (* days-since-mon 86400))))
           (target (time-add this-monday (seconds-to-time (* delta 7 86400)))))
     (string-to-number (format-time-string "%V" target))))
@@ -47,7 +48,7 @@ DONE/CANCELED は除外。"
             (org-toggle-tag from-tag 'off)
             (org-toggle-tag to-tag 'on)
             (setq count (1+ count)))))
-      (format "w%02d-DONE-CANCELED" from-week) 'agenda)
+      (format "w%02d/-DONE-CANCELED" from-week) 'agenda)
     (my/org--save-modified-agenda-buffers)
     count))
 
@@ -87,18 +88,26 @@ DONE/CANCELED は除外。今週以降のタグ（将来タスク）はそのま
     (message "[先週以前→今週] 完了: %s へ %d件移動" current-tag count)))
 
 
-(defun my/org-generate-weekly-tags ()
-  "今週から my/org-week-tag-future-weeks 週間後までの週番号タグ(w01-w53)を生成して設定します。"
-  (let* ((current-week (string-to-number (format-time-string "%V")))
-          (weeks-to-show my/org-week-tag-future-weeks)
-          (tag-list '()))
-    (dotimes (i (1+ weeks-to-show))
-      (let* ((week (+ current-week i))
-              ;; 53週を超える場合は1週に戻る計算
-              (adjusted-week (if (> week 53) (- week 53) week))
-              (tag-name (format "w%02d" adjusted-week)))
-        (push (cons tag-name nil) tag-list)))
-    (setq org-tag-alist (nreverse tag-list))))
+(defvar my/org-weekly-tags--generated-week nil
+  "`my/org-generate-weekly-tags' を最後に実行した ISO 週番号タグ。")
 
-;; 実行して適用
+(defun my/org-generate-weekly-tags ()
+  "今週から `my/org-week-tag-future-weeks' 週間後までの週番号タグを生成して設定する。"
+  (interactive)
+  (let ((tag-list '()))
+    (dotimes (i (1+ my/org-week-tag-future-weeks))
+      (push (cons (format "w%02d" (my/org-week-info i)) nil) tag-list))
+    (setq my/org-weekly-tags--generated-week (my/current-week-tag)
+          org-tag-alist (nreverse tag-list))))
+
+(defun my/org-ensure-weekly-tags ()
+  "週をまたいでいたら `org-tag-alist' の週番号タグを再生成する。"
+  (unless (equal my/org-weekly-tags--generated-week (my/current-week-tag))
+    (my/org-generate-weekly-tags)))
+
+;; 起動時に適用し、週またぎでも自動更新する（family-notes の org-mode-hook より先に走らせる）
 (my/org-generate-weekly-tags)
+(add-hook 'org-mode-hook #'my/org-ensure-weekly-tags -10)
+
+(provide 'org-task-week)
+;;; lib/org-task-week.el ends here

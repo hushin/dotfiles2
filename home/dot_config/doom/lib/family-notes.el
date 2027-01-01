@@ -334,7 +334,7 @@ MONTH 省略時は対話的に年月を入力する（既定は今月）。"
 
 (defun my/family-notes-register-capture-templates ()
   "family-notes 用のテンプレートを `org-capture-templates' に追加する。"
-  (when-let ((dir (my/family-notes-dir)))
+  (when-let* ((dir (my/family-notes-dir)))
     (let* ((inbox (expand-file-name "gtd/inbox-bot.org" dir))
            (ril (expand-file-name "gtd/read-it-later.org" dir))
            (templates

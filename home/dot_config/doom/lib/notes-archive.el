@@ -224,7 +224,7 @@ CRLF が混在するファイルでは行末の CR のせいで org がタグを
             (cl-incf count (my/notes-archive--flush-container af))))))
     (when found
       (save-buffer)
-      (when-let ((abuf (find-buffer-visiting af)))
+      (when-let* ((abuf (find-buffer-visiting af)))
         (with-current-buffer abuf (save-buffer))))
     (when (called-interactively-p 'interactive)
       (message "notes-archive: %d 件をアーカイブしました" count))
@@ -270,7 +270,7 @@ CRLF が混在するファイルでは行末の CR のせいで org がタグを
                     (when (> n 0) (cl-incf files) (cl-incf total n)))
                 (unless pre (kill-buffer buf))
                 (unless apre
-                  (when-let ((ab (find-buffer-visiting af)))
+                  (when-let* ((ab (find-buffer-visiting af)))
                     (kill-buffer ab)))))))))
     (message "notes-archive: %d ファイル、%d 件をアーカイブしました" files total)
     (cons files total)))

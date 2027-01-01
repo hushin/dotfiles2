@@ -1,7 +1,7 @@
 ;;; org-timestamp.el --- Org mode timestamp functions -*- lexical-binding: t; -*-
 
-(defun my/org-insert-created-timestamp ()
-  "Insert timestamp as plain text after heading"
+(defun my/org-insert-created-timestamp (&rest _)
+  "Insert timestamp as plain text after heading."
   (interactive)
   (let ((heading-pos (point)))  ; 現在位置（見出し）を保存
     (org-back-to-heading t)
@@ -31,8 +31,9 @@
        (my/org-mode-timestamp-on)
        (message "Timestamp insertion enabled"))))
 
-;; Global keybinding for timestamp toggle
-(global-set-key (kbd "C-c C-x t") #'my/org-mode-timestamp-toggle)
+;; org-mode keybinding for timestamp toggle
+(with-eval-after-load 'org
+  (define-key org-mode-map (kbd "C-c C-x t") #'my/org-mode-timestamp-toggle))
 
 (provide 'org-timestamp)
 ;;; org-timestamp.el ends here

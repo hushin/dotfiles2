@@ -199,7 +199,7 @@ CALLBACK は (EXIT-CODE STDOUT STDERR) を受ける。"
 (defun my/notes-git--start-next (repo)
   (unless (or (my/notes-git-repo-process repo)
               (my/notes-git-repo-stopped repo))
-    (when-let ((action (pop (my/notes-git-repo-queue repo))))
+    (when-let* ((action (pop (my/notes-git-repo-queue repo))))
       (setf (my/notes-git-repo-current repo) action)
       (pcase action
         ('pull (my/notes-git--pull-flow repo))
@@ -329,7 +329,7 @@ CALLBACK は (EXIT-CODE STDOUT STDERR) を受ける。"
   (let ((dir (my/notes-git-repo-dir repo)))
     (seq-some
       (lambda (buf)
-        (when-let ((file (buffer-file-name buf)))
+        (when-let* ((file (buffer-file-name buf)))
           (and (my/notes-git--file-in-dir-p file dir)
                (buffer-modified-p buf))))
       (buffer-list))))
@@ -390,8 +390,8 @@ CALLBACK は (EXIT-CODE STDOUT STDERR) を受ける。"
     (my/notes-git--periodic-repo repo)))
 
 (defun my/notes-git--after-save ()
-  (when-let ((file buffer-file-name)
-             (repo (my/notes-git--repo-for-file file)))
+  (when-let* ((file buffer-file-name)
+              (repo (my/notes-git--repo-for-file file)))
     (unless (my/notes-git-repo-stopped repo)
       (my/notes-git--schedule-commit repo))))
 

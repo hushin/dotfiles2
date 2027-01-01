@@ -3,11 +3,12 @@
 (defun my/org-get-title-from-file (file)
   "Extracts the #+TITLE from the org FILE, or uses the filename if none found."
   (with-temp-buffer
-    (insert-file-contents file)
+    (insert-file-contents file nil 0 4096)
     (goto-char (point-min))
-    (if (re-search-forward "^#\\+title:\\s-*\\(.+\\)$" nil t)
-        (match-string 1)
-      (file-name-nondirectory file))))
+    (let ((case-fold-search t))
+      (if (re-search-forward "^#\\+title:[ \t]*\\(.+\\)$" nil t)
+          (string-trim (match-string 1))
+        (file-name-nondirectory file)))))
 
 (defun my/org-list-files-in-directory (dir)
   "Lists all org files in the given directory DIR within org-roam-directory."
@@ -20,12 +21,16 @@
     (select-window main-window)
     (find-file file)))
 
-(defun my/org-file-link-action (file)
+(defun my/org-file-link-action (file &optional _arg)
   "Custom action for org file links to open in main window."
   (my/org-open-file-main-window file))
 
+(with-eval-after-load 'ol
+  (org-link-set-parameters "orgfile"
+                           :follow #'my/org-file-link-action))
+
 (defun my/org-generate-buffer-from-files (files dir)
-  "Create a buffer that lists FILES with their titles as links, and display it in a side window.
+  "Create a buffer that lists FILES with their titles as links in a side window.
 DIR is the directory name for display purposes."
   (let* ((buf (get-buffer-create "*Org-Roam Files*"))
          (window (display-buffer-in-side-window
@@ -35,15 +40,14 @@ DIR is the directory name for display purposes."
                     (window-width . 30)
                     (preserve-size . (t . nil))))))
     (with-current-buffer buf
-      (erase-buffer)
-      (org-mode)
-      (org-link-set-parameters "orgfile"
-                               :follow #'my/org-file-link-action)
-      (insert (format "Files in %s\n\n" dir))
-      (dolist (file files)
-        (let ((title (my/org-get-title-from-file file)))
-          (insert (format "- [[orgfile:%s][%s]]\n" file title))))
-      (goto-char (point-min))
+      (let ((inhibit-read-only t))
+        (erase-buffer)
+        (org-mode)
+        (insert (format "Files in %s\n\n" dir))
+        (dolist (file files)
+          (let ((title (my/org-get-title-from-file file)))
+            (insert (format "- [[orgfile:%s][%s]]\n" file title))))
+        (goto-char (point-min)))
       (read-only-mode 1))
     ;; サイドウィンドウにフォーカスを移動
     (select-window window)))

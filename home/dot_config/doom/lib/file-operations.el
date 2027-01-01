@@ -1,4 +1,4 @@
-;;; file-operations.el --- File manipulation functions and keybindings
+;;; file-operations.el --- File manipulation functions and keybindings -*- lexical-binding: t; -*-
 
 ;; ファイル移動
 (defun move-buffer-file-to-directory ()
@@ -31,18 +31,15 @@
           (kill-buffer))))))
 
 ;; アーカイブフォルダへ移動
-(defun org-roam-move-file-to-archives ()
-  "Move the current org-roam file to the archives directory, maintaining the directory structure, and open the moved file in a buffer."
-  (interactive)
+(defun my/org-roam--move-file-to-archive-subdir (subdir)
+  "現在の org-roam ファイルを `org-roam-directory'/SUBDIR 配下へディレクトリ構造を保って移動する。"
   (let* ((file-path (buffer-file-name))
-         (relative-path (file-relative-name file-path org-roam-directory))
-         (archive-path (concat (file-name-as-directory org-roam-directory)
-                               "archives/"
-                               relative-path)))
+         (roam-dir (file-name-as-directory org-roam-directory))
+         (archive-root (concat roam-dir (file-name-as-directory subdir)))
+         (relative-path (file-relative-name file-path roam-dir))
+         (archive-path (concat archive-root relative-path)))
     (when (and (org-roam-file-p)
-               (not (string-prefix-p (concat (file-name-as-directory org-roam-directory)
-                                             "archives/")
-                                     file-path)))
+               (not (string-prefix-p archive-root file-path)))
       (mkdir (file-name-directory archive-path) t)
       (rename-file file-path archive-path)
       (set-visited-file-name archive-path)
@@ -52,38 +49,23 @@
         (recentf-remove-if-non-kept file-path))
       (message "File moved to archives: %s" archive-path))))
 
-(defun org-roam-move-file-to-canceled-archives ()
-  "Move the current org-roam file to the archives/canceled directory, maintaining the directory structure, and open the moved file in a buffer."
+(defun org-roam-move-file-to-archives ()
+  "Move the current org-roam file to the archives directory."
   (interactive)
-  (let* ((file-path (buffer-file-name))
-         (relative-path (file-relative-name file-path org-roam-directory))
-         (archive-path (concat (file-name-as-directory org-roam-directory)
-                               "archives/canceled/"
-                               relative-path)))
-    (when (and (org-roam-file-p)
-               (not (string-prefix-p (concat (file-name-as-directory org-roam-directory)
-                                             "archives/canceled/")
-                                     file-path)))
-      (mkdir (file-name-directory archive-path) t)
-      (rename-file file-path archive-path)
-      (set-visited-file-name archive-path)
-      (set-buffer-modified-p nil)
-      (when (fboundp 'recentf-add-file)
-        (recentf-add-file archive-path)
-        (recentf-remove-if-non-kept file-path))
-      (message "File moved to archives: %s" archive-path))))
+  (my/org-roam--move-file-to-archive-subdir "archives"))
+
+(defun org-roam-move-file-to-canceled-archives ()
+  "Move the current org-roam file to the archives/canceled directory."
+  (interactive)
+  (my/org-roam--move-file-to-archive-subdir "archives/canceled"))
 
 ;; キーバインディング
 (map! :leader
-  (:prefix "f"
-    :desc "Move buffer file to directory" "m" #'move-buffer-file-to-directory)
-  (:prefix "f"
-    :desc "Delete file" "D" #'delete-file-and-buffer)
-  (:prefix "f"
-    :desc "archive file" "A" #'org-roam-move-file-to-archives)
-  (:prefix "f"
-    :desc "archive/cancel file" "Q" #'org-roam-move-file-to-canceled-archives)
-  )
+      (:prefix "f"
+       :desc "Move buffer file to directory" "m" #'move-buffer-file-to-directory
+       :desc "Delete file" "D" #'delete-file-and-buffer
+       :desc "archive file" "A" #'org-roam-move-file-to-archives
+       :desc "archive/cancel file" "Q" #'org-roam-move-file-to-canceled-archives))
 
 ;;; :ARCHIVE: サブツリー抽出
 

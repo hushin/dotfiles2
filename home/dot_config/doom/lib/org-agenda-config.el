@@ -40,6 +40,9 @@ notes は直下の *.org と gtd/ areas/ projects/ posts/ resources/ 配下。
     (my/org--agenda-files-in "resources")
     (my/org--family-agenda-files)))
 
+(defvar my-default-org-agenda-files nil
+  "通常アジェンダの対象ファイル一覧。")
+
 (defun my/org--set-agenda-files ()
   "アジェンダ対象を再計算して `org-agenda-files' に設定する。"
   (interactive)
@@ -48,7 +51,7 @@ notes は直下の *.org と gtd/ areas/ projects/ posts/ resources/ 配下。
 
 (defun my/org-agenda-skip-family-other ()
   "`my/family-notes-skip-tags' に含まれる担当タグが付いた見出しを通常アジェンダから除外する。"
-  (when-let ((skip-tags (bound-and-true-p my/family-notes-skip-tags)))
+  (when-let* ((skip-tags (bound-and-true-p my/family-notes-skip-tags)))
     (when (seq-some (lambda (tag) (member tag skip-tags))
                     (org-get-tags nil t))
       (save-excursion
@@ -139,7 +142,7 @@ RET（`org-agenda-switch-to'）でそのファイルを開く。"
 
 (defun my/org-agenda--file-title (item)
   "agenda の ITEM があるファイルの #+title（無ければバッファ名）。"
-  (when-let ((m (get-text-property 0 'org-marker item)))
+  (when-let* ((m (get-text-property 0 'org-marker item)))
     (with-current-buffer (marker-buffer m)
       (or (vulpea-buffer-prop-get "title") (buffer-name)))))
 
@@ -270,7 +273,6 @@ Refer to `org-agenda-prefix-format' for more information."
               (org-agenda-span 'day)
               (org-agenda-log-mode-items '(closed clock))
               (org-agenda-show-log t)
-              ; nil にしないと org-element-at-point の Warning が出る
               (org-agenda-use-time-grid nil)
               (org-super-agenda-groups
                 '(
@@ -286,7 +288,6 @@ Refer to `org-agenda-prefix-format' for more information."
               (org-agenda-start-on-weekday 1) ; 月曜日開始
               (org-agenda-log-mode-items '(closed clock))
               (org-agenda-show-log t)
-              ; nil にしないと org-element-at-point の Warning が出る
               (org-agenda-use-time-grid nil)
               (org-super-agenda-groups
                 '(

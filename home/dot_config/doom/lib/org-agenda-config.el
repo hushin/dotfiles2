@@ -210,18 +210,22 @@ Usage example:
         '((agenda . \" %(vulpea-agenda-category) %?-12t %12s\")))
 
 Refer to `org-agenda-prefix-format' for more information."
-    (let* ((file-name (when buffer-file-name
-                        (file-name-sans-extension
-                          (file-name-nondirectory buffer-file-name))))
-            (title (vulpea-buffer-prop-get "title"))
-            (category (org-get-category))
-            (result
-              (or (if (and
-                        title
-                        (string-equal category file-name))
-                    title
-                    category)
-                "")))
+    ;; org-agenda-add-time-grid-maybe 等は *Org Agenda*（非 org-mode）バッファから
+    ;; この関数を呼ぶため、org-mode 以外では org-get-category を呼ばない
+    (let* ((result
+             (if (derived-mode-p 'org-mode)
+               (let* ((file-name (when buffer-file-name
+                                   (file-name-sans-extension
+                                     (file-name-nondirectory buffer-file-name))))
+                       (title (vulpea-buffer-prop-get "title"))
+                       (category (org-get-category)))
+                 (or (if (and
+                           title
+                           (string-equal category file-name))
+                       title
+                       category)
+                   ""))
+               "")))
       (if (numberp len)
         (let* ((truncated (truncate-string-to-width result (- len 3) 0 ?\s "..."))
                 (width (string-width truncated))
